@@ -16,10 +16,16 @@ pub const ProcessRunRequest = struct {
 };
 
 pub const ProcessTerminationKind = enum {
-    exited, signal, stopped, unknown,
+    exited,
+    signal,
+    stopped,
+    unknown,
     pub fn asText(self: ProcessTerminationKind) []const u8 {
         return switch (self) {
-            .exited => "exited", .signal => "signal", .stopped => "stopped", .unknown => "unknown",
+            .exited => "exited",
+            .signal => "signal",
+            .stopped => "stopped",
+            .unknown => "unknown",
         };
     }
 };
@@ -46,7 +52,9 @@ pub const ProcessRunner = struct {
     pub fn run(self: ProcessRunner, allocator: std.mem.Allocator, request: ProcessRunRequest) anyerror!ProcessRunResult {
         return self.vtable.run(self.ptr, allocator, request);
     }
-    pub fn name(self: ProcessRunner) []const u8 { return self.vtable.name(self.ptr); }
+    pub fn name(self: ProcessRunner) []const u8 {
+        return self.vtable.name(self.ptr);
+    }
     pub fn deinit(self: ProcessRunner, allocator: std.mem.Allocator) void {
         if (self.vtable.deinit) |deinit_fn| deinit_fn(self.ptr, allocator);
     }
@@ -54,11 +62,15 @@ pub const ProcessRunner = struct {
 
 pub const NativeProcessRunner = struct {
     const vtable = ProcessRunner.VTable{ .run = runErased, .name = nameErased, .deinit = null };
-    pub fn init() NativeProcessRunner { return .{}; }
+    pub fn init() NativeProcessRunner {
+        return .{};
+    }
     pub fn runner(self: *NativeProcessRunner) ProcessRunner {
         return .{ .ptr = @ptrCast(self), .vtable = &vtable };
     }
-    pub fn runnerName() []const u8 { return "native"; }
+    pub fn runnerName() []const u8 {
+        return "native";
+    }
 
     fn getIo() std.Io {
         const t = std.Io.Threaded.global_single_threaded;
@@ -132,7 +144,9 @@ pub const NativeProcessRunner = struct {
     fn runErased(ptr: *anyopaque, allocator: std.mem.Allocator, request: ProcessRunRequest) anyerror!ProcessRunResult {
         return @as(*NativeProcessRunner, @ptrCast(@alignCast(ptr))).run(allocator, request);
     }
-    fn nameErased(_: *anyopaque) []const u8 { return runnerName(); }
+    fn nameErased(_: *anyopaque) []const u8 {
+        return runnerName();
+    }
 };
 
 const PipeCapture = struct {
@@ -211,7 +225,12 @@ fn pollExited(child: *std.process.Child) !?std.process.Child.Term {
     if (child.id == null) return null;
     const pid = child.id.?;
     var status: c_int = 0;
-    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+    // `std.c.waitpid` requires libc, which is only linked by default on
+    // macOS/Windows; use the raw wait4 syscall on Linux instead.
+    const rc: isize = switch (builtin.os.tag) {
+        .linux => @bitCast(std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG)),
+        else => std.c.waitpid(pid, &status, std.c.W.NOHANG),
+    };
     if (rc == 0) return null;
     if (rc < 0) return error.ProcessWaitFailed;
     const term = statusToTerm(@bitCast(status));
@@ -233,23 +252,31 @@ fn statusToTerm(status: u32) std.process.Child.Term {
 fn exitCodeFromTerm(term: std.process.Child.Term) i32 {
     return switch (term) {
         .exited => |code| @intCast(code),
-        .signal => |sig| -@as(i32, @intCast(@intFromEnum(sig))),
-        .stopped => |sig| -@as(i32, @intCast(@intFromEnum(sig))),
+        .signal => |sig| -@as(i32, @intCast(@backingInt(sig))),
+        .stopped => |sig| -@as(i32, @intCast(@backingInt(sig))),
         .unknown => |status| -@as(i32, @intCast(status)),
     };
 }
 
 fn termKindFromTerm(term: std.process.Child.Term) ProcessTerminationKind {
     return switch (term) {
-        .exited => .exited, .signal => .signal, .stopped => .stopped, .unknown => .unknown,
+        .exited => .exited,
+        .signal => .signal,
+        .stopped => .stopped,
+        .unknown => .unknown,
     };
 }
 
-pub fn shellArgv(command: []const u8) []const []const u8 {
-    return switch (builtin.os.tag) {
-        .windows => &.{ "cmd.exe", "/C", command },
-        else => &.{ "sh", "-c", command },
+/// Builds the shell argv for `command` into the caller-provided `out` buffer
+/// and returns the slice to pass as `ProcessRunRequest.argv`.
+/// `out` must outlive the process run request — returning a pointer to a
+/// stack-allocated array would leave `argv` dangling.
+pub fn shellArgv(command: []const u8, out: *[3][]const u8) []const []const u8 {
+    out.* = switch (builtin.os.tag) {
+        .windows => .{ "cmd.exe", "/C", command },
+        else => .{ "sh", "-c", command },
     };
+    return out;
 }
 
 fn trimLineEndings(text: []const u8) []const u8 {
@@ -257,8 +284,10 @@ fn trimLineEndings(text: []const u8) []const u8 {
 }
 
 test "native process runner executes command successfully" {
+    var argv_buf: [3][]const u8 = undefined;
+    const argv = shellArgv("echo hello", &argv_buf);
     var runner_inst = NativeProcessRunner.init();
-    var result = try runner_inst.run(std.testing.allocator, .{ .argv = shellArgv("echo hello") });
+    var result = try runner_inst.run(std.testing.allocator, .{ .argv = argv });
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(i32, 0), result.exit_code);
     try std.testing.expectEqualStrings("hello", trimLineEndings(result.stdout));
@@ -274,19 +303,30 @@ test "native process runner reports missing command" {
 }
 
 test "native process runner returns non-zero exit code" {
-    const command = switch (builtin.os.tag) { .windows => "exit /B 7", else => "exit 7" };
+    const command = switch (builtin.os.tag) {
+        .windows => "exit /B 7",
+        else => "exit 7",
+    };
+    var argv_buf: [3][]const u8 = undefined;
+    const argv = shellArgv(command, &argv_buf);
     var runner_inst = NativeProcessRunner.init();
-    var result = try runner_inst.run(std.testing.allocator, .{ .argv = shellArgv(command) });
+    var result = try runner_inst.run(std.testing.allocator, .{ .argv = argv });
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(i32, 7), result.exit_code);
     try std.testing.expectEqualStrings("exited", result.term_kind.asText());
 }
 
 test "native process runner enforces timeout" {
-    const command = switch (builtin.os.tag) { .windows => "ping 127.0.0.1 -n 3 >NUL", else => "sleep 1" };
+    const command = switch (builtin.os.tag) {
+        .windows => "ping 127.0.0.1 -n 3 >NUL",
+        else => "sleep 1",
+    };
+    var argv_buf: [3][]const u8 = undefined;
+    const argv = shellArgv(command, &argv_buf);
     var runner_inst = NativeProcessRunner.init();
     try std.testing.expectError(error.ProcessTimedOut, runner_inst.run(std.testing.allocator, .{
-        .argv = shellArgv(command), .timeout_ms = 100,
+        .argv = argv,
+        .timeout_ms = 100,
     }));
 }
 
@@ -296,18 +336,28 @@ test "native process runner honors cwd" {
     const io = std.Io.Threaded.global_single_threaded.*.io();
     const cwd_path = try tmp_dir.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(cwd_path);
-    const command = switch (builtin.os.tag) { .windows => "cd", else => "pwd" };
+    const command = switch (builtin.os.tag) {
+        .windows => "cd",
+        else => "pwd",
+    };
+    var argv_buf: [3][]const u8 = undefined;
+    const argv = shellArgv(command, &argv_buf);
     var runner_inst = NativeProcessRunner.init();
-    var result = try runner_inst.run(std.testing.allocator, .{ .argv = shellArgv(command), .cwd = cwd_path });
+    var result = try runner_inst.run(std.testing.allocator, .{ .argv = argv, .cwd = cwd_path });
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(cwd_path, trimLineEndings(result.stdout));
 }
 
 test "native process runner injects env vars" {
-    const command = switch (builtin.os.tag) { .windows => "echo %FRAMEWORK_EFFECT_TEST_ENV%", else => "printf '%s' \"$FRAMEWORK_EFFECT_TEST_ENV\"" };
+    const command = switch (builtin.os.tag) {
+        .windows => "echo %FRAMEWORK_EFFECT_TEST_ENV%",
+        else => "printf '%s' \"$FRAMEWORK_EFFECT_TEST_ENV\"",
+    };
+    var argv_buf: [3][]const u8 = undefined;
+    const argv = shellArgv(command, &argv_buf);
     var runner_inst = NativeProcessRunner.init();
     var result = try runner_inst.run(std.testing.allocator, .{
-        .argv = shellArgv(command),
+        .argv = argv,
         .env = &.{.{ .key = "FRAMEWORK_EFFECT_TEST_ENV", .value = "effects-ok" }},
     });
     defer result.deinit(std.testing.allocator);

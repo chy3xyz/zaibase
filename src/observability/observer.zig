@@ -57,7 +57,9 @@ pub const MemoryObserver = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         for (self.events.items) |*event| {
@@ -74,7 +76,9 @@ pub const MemoryObserver = struct {
     }
 
     pub fn record(self: *Self, topic: []const u8, payload_json: []const u8) void {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         self.events.append(self.allocator, .{
@@ -92,7 +96,9 @@ pub const MemoryObserver = struct {
     }
 
     pub fn snapshot(self: *Self, allocator: std.mem.Allocator) ![]ObservedEvent {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         const events = try allocator.alloc(ObservedEvent, self.events.items.len);

@@ -83,10 +83,8 @@ pub const TraceTextFile = struct {
         const seconds = day_seconds.getSecondsIntoMinute();
 
         const header = try std.fmt.bufPrint(buf[pos..], "{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} [{s}] {s}: {s}", .{
-            hours, minutes, seconds, ts_ms,
-            record.level.label(),
-            record.subsystem,
-            record.message,
+            hours,                minutes,          seconds,        ts_ms,
+            record.level.label(), record.subsystem, record.message,
         });
         pos += header.len;
 

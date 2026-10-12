@@ -208,5 +208,3 @@ test "command surface and direct tool invocation return same output" {
         else => return error.UnexpectedEnvelopeVariant,
     }
 }
-
-

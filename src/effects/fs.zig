@@ -123,12 +123,10 @@ pub const NativeFileSystem = struct {
     }
 
     pub fn atomicWriteFile(_: *NativeFileSystem, path: []const u8, bytes: []const u8) !void {
-
         const io_a = std.Io.Threaded.global_single_threaded.*.io();
         var atomic = try std.Io.Dir.cwd().createFileAtomic(io_a, path, .{
             .make_path = true,
             .replace = true,
-
         });
         defer atomic.deinit(io_a);
         try atomic.file.writeStreamingAll(io_a, bytes);
@@ -332,5 +330,3 @@ test "native file system moves a file" {
     try std.testing.expectEqualStrings("move", loaded);
     try std.testing.expectError(error.FileNotFound, fs_native.readFileAlloc(std.testing.allocator, old_path, 1024));
 }
-
-

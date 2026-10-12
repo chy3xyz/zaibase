@@ -224,7 +224,10 @@ pub const CommandDispatcher = struct {
     }
 
     pub fn dispatch(self: *const Self, request: CommandRequest, confirm_risk: bool) anyerror!CommandEnvelope {
-        const started_at_ms = (blk: { const io = std.Io.Threaded.global_single_threaded.*.io(); break :blk std.Io.Timestamp.now(io, .real).toMilliseconds(); });
+        const started_at_ms = (blk: {
+            const io = std.Io.Threaded.global_single_threaded.*.io();
+            break :blk std.Io.Timestamp.now(io, .real).toMilliseconds();
+        });
         self.logInfo("command received", request, null, null);
         try self.emitCommandEvent("command.started", request, null, null, null, null);
 
@@ -539,7 +542,10 @@ pub const CommandDispatcher = struct {
 };
 
 fn elapsedSince(started_at_ms: i64) u64 {
-    const now = (blk: { const io = std.Io.Threaded.global_single_threaded.*.io(); break :blk std.Io.Timestamp.now(io, .real).toMilliseconds(); });
+    const now = (blk: {
+        const io = std.Io.Threaded.global_single_threaded.*.io();
+        break :blk std.Io.Timestamp.now(io, .real).toMilliseconds();
+    });
     if (now <= started_at_ms) {
         return 0;
     }
@@ -848,5 +854,3 @@ test "command dispatcher maps handler failure to shared app error" {
     try std.testing.expect(!envelope.ok);
     try std.testing.expectEqualStrings(core.error_model.code.CORE_TIMEOUT, envelope.app_error.?.code);
 }
-
-

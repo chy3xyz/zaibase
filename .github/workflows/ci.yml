@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: build-and-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Caches the Zig global + local cache directories across runs
+      # (OS is always part of the cache key).
+      - name: Set up Zig 0.17.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.17.0
+
+      # Cheap checks first so failures surface fast.
+      - name: Check formatting
+        run: zig build fmt
+
+      - name: Build
+        run: zig build
+
+      # std.testing.allocator enforces the 0-leak / 0-crash rules from
+      # references/RULES.md: any leak or crash fails this step.
+      - name: Test
+        run: zig build test

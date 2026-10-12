@@ -218,5 +218,3 @@ test "metrics observer tracks command and task counters" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.task_results_written);
     try std.testing.expectEqual(@as(usize, 1), snapshot.flush_count);
 }
-
-

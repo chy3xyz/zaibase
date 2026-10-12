@@ -534,5 +534,3 @@ test "validator infers object array schema when element fields are provided" {
     try std.testing.expectEqualStrings("tools[0].name", report.issues.items[0].path);
     try std.testing.expectEqualStrings("tools[0].id", report.issues.items[1].path);
 }
-
-

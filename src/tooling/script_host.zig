@@ -206,9 +206,7 @@ test "script host executes json-stdio script successfully" {
     };
 
     const py_code =
-        "import json,sys;"
-        ++ "req=json.load(sys.stdin);"
-        ++ "print(json.dumps({'ok': True, 'output_json': req['params_json']}))";
+        "import json,sys;" ++ "req=json.load(sys.stdin);" ++ "print(json.dumps({'ok': True, 'output_json': req['params_json']}))";
 
     var result = try host.run(&ctx, .{
         .program = "python3",
@@ -367,5 +365,3 @@ test "script host logs stderr and emits failure events" {
     }
     try std.testing.expect(saw_stderr_log);
 }
-
-

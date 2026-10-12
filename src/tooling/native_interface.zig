@@ -23,8 +23,8 @@ pub fn assertToolInterface(comptime T: type) void {
     if (execute_info != .@"fn") @compileError(@typeName(T) ++ ".execute must be a function");
 
     const fn_info = execute_info.@"fn";
-    if (fn_info.params.len != 1) @compileError(@typeName(T) ++ ".execute must accept exactly one parameter");
-    if (fn_info.params[0].type != *const tool_context.ToolContext) {
+    if (fn_info.param_types.len != 1) @compileError(@typeName(T) ++ ".execute must accept exactly one parameter");
+    if (fn_info.param_types[0].? != *const tool_context.ToolContext) {
         @compileError(@typeName(T) ++ ".execute must accept *const ToolContext");
     }
 }
@@ -91,5 +91,3 @@ test "native tool helper builds definition and executes through handler" {
     defer std.testing.allocator.free(output);
     try std.testing.expectEqualStrings("{\"via\":\"helper\"}", output);
 }
-
-

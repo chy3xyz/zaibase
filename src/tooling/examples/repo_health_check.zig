@@ -182,5 +182,3 @@ test "repo health check supports command surface execution" {
         else => return error.UnexpectedEnvelopeVariant,
     }
 }
-
-

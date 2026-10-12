@@ -218,5 +218,3 @@ test "validation report writes issue details as raw json" {
 
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "\"details\":{\"expected\":\"string\",\"actual\":\"boolean\"}") != null);
 }
-
-

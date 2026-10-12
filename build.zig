@@ -25,9 +25,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the zaibase executable");
     run_step.dependOn(&run_cmd.step);
@@ -69,6 +67,6 @@ pub fn build(b: *std.Build) void {
 
     // ── Format check ────────────────────────────────────────────────
     const fmt_step = b.step("fmt", "Check source formatting");
-    const fmt = b.addFmt(.{ .paths = &.{"src"}, .check = true });
+    const fmt = b.addFmt(.{ .paths = b.pathList(&.{"src"}), .check = true });
     fmt_step.dependOn(&fmt.step);
 }

@@ -83,5 +83,3 @@ test "business services demo works through command context user_data" {
         else => return error.UnexpectedEnvelopeVariant,
     }
 }
-
-

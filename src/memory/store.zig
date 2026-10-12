@@ -23,14 +23,28 @@ pub const MemoryEntry = struct {
 
     /// Deep-clone for ownership transfer.
     pub fn clone(self: MemoryEntry, allocator: std.mem.Allocator) !MemoryEntry {
-        return .{
+        var cloned = MemoryEntry{
             .id = try allocator.dupe(u8, self.id),
             .key = try allocator.dupe(u8, self.key),
             .value = try allocator.dupe(u8, self.value),
-            .tags = if (self.tags.len > 0) try allocator.dupe([]const u8, self.tags) else &.{},
+            .tags = &.{},
             .ts_unix_ms = self.ts_unix_ms,
             .ttl_ms = self.ttl_ms,
         };
+        errdefer cloned.deinit(allocator);
+
+        if (self.tags.len > 0) {
+            const tags = try allocator.alloc([]const u8, self.tags.len);
+            for (self.tags, 0..) |t, i| {
+                tags[i] = allocator.dupe(u8, t) catch |err| {
+                    for (tags[0..i]) |done| allocator.free(done);
+                    allocator.free(tags);
+                    return err;
+                };
+            }
+            cloned.tags = tags;
+        }
+        return cloned;
     }
 
     pub fn deinit(self: *MemoryEntry, allocator: std.mem.Allocator) void {
@@ -38,7 +52,7 @@ pub const MemoryEntry = struct {
         allocator.free(self.key);
         allocator.free(self.value);
         for (self.tags) |t| allocator.free(t);
-        allocator.free(self.tags);
+        if (self.tags.len > 0) allocator.free(self.tags);
     }
 };
 
@@ -97,7 +111,7 @@ pub const MemoryStore = struct {
 };
 
 test "MemoryEntry clone and deinit lifecycle" {
-    var entry = MemoryEntry{ .id = "mem_01", .key = "decision.strategy", .value = "retry", .tags = &.{"retry", "http"}, .ts_unix_ms = 1000 };
+    var entry = MemoryEntry{ .id = "mem_01", .key = "decision.strategy", .value = "retry", .tags = &.{ "retry", "http" }, .ts_unix_ms = 1000 };
     var cloned = try entry.clone(std.testing.allocator);
     defer cloned.deinit(std.testing.allocator);
 

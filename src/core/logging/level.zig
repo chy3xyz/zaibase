@@ -17,7 +17,7 @@ pub const LogLevel = enum(u8) {
     pub const @"error" = LogLevel.err;
 
     pub fn enabled(self: LogLevel, min_level: LogLevel) bool {
-        return @intFromEnum(self) >= @intFromEnum(min_level);
+        return @backingInt(self) >= @backingInt(min_level);
     }
 
     /// Short uppercase label for console rendering.

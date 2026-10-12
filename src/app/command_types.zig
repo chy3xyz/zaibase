@@ -17,7 +17,7 @@ pub const Authority = enum(u8) {
     }
 
     pub fn allows(granted: Authority, required: Authority) bool {
-        return @intFromEnum(granted) >= @intFromEnum(required);
+        return @backingInt(granted) >= @backingInt(required);
     }
 };
 
@@ -59,5 +59,3 @@ test "authority ordering is stable" {
     try std.testing.expect(Authority.allows(.operator, .public));
     try std.testing.expect(!Authority.allows(.public, .admin));
 }
-
-

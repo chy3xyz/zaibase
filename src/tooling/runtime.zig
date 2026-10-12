@@ -107,5 +107,3 @@ test "tooling runtime initializes with owned runner and script host" {
     try std.testing.expect(tooling_runtime.tool_runner.registry == &registry);
     try std.testing.expect(tooling_runtime.script_host.process_runner.name().len > 0);
 }
-
-

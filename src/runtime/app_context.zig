@@ -361,5 +361,3 @@ test "app context can build config pipeline with shared stores" {
     try std.testing.expectEqual(@as(usize, 1), app_context.config_change_log.count());
     try std.testing.expectEqual(@as(usize, 1), app_context.config_side_effects.count());
 }
-
-

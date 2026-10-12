@@ -122,7 +122,9 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         for (self.events.items) |*event| {
@@ -144,7 +146,9 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn publish(self: *Self, topic: []const u8, payload_json: []const u8) anyerror!u64 {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         const seq = self.next_seq;
@@ -153,7 +157,10 @@ pub const MemoryEventBus = struct {
         try self.events.append(self.allocator, .{
             .seq = seq,
             .topic = try self.allocator.dupe(u8, topic),
-            .ts_unix_ms = (blk: { const io = std.Io.Threaded.global_single_threaded.*.io(); break :blk std.Io.Timestamp.now(io, .real).toMilliseconds(); }),
+            .ts_unix_ms = (blk: {
+                const io = std.Io.Threaded.global_single_threaded.*.io();
+                break :blk std.Io.Timestamp.now(io, .real).toMilliseconds();
+            }),
             .payload_json = try self.allocator.dupe(u8, payload_json),
         });
 
@@ -161,13 +168,17 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn snapshot(self: *Self, allocator: std.mem.Allocator) anyerror![]RuntimeEvent {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
         return self.cloneEvents(allocator, self.events.items);
     }
 
     pub fn pollAfter(self: *Self, allocator: std.mem.Allocator, after_seq: u64) anyerror![]RuntimeEvent {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         var matches: std.ArrayListUnmanaged(RuntimeEvent) = .empty;
@@ -183,7 +194,9 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn latestSeq(self: *Self) u64 {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         if (self.events.items.len == 0) {
@@ -193,7 +206,9 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn subscribe(self: *Self, topic_filters: []const []const u8, after_seq: u64) anyerror!u64 {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         if (self.subscriptions.items.len >= self.max_subscriptions) {
@@ -220,7 +235,9 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn unsubscribe(self: *Self, subscription_id: u64) anyerror!void {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         for (self.subscriptions.items, 0..) |*subscription, index| {
@@ -234,7 +251,9 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn pollSubscription(self: *Self, allocator: std.mem.Allocator, subscription_id: u64, limit: usize) anyerror!EventBatch {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
 
         const subscription = self.findSubscriptionLocked(subscription_id) orelse return error.SubscriptionNotFound;
@@ -279,13 +298,17 @@ pub const MemoryEventBus = struct {
     }
 
     pub fn subscriptionCount(self: *Self) usize {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
         return self.subscriptions.items.len;
     }
 
     pub fn count(self: *Self) usize {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         defer self.mutex.unlock();
         return self.events.items.len;
     }
@@ -431,5 +454,3 @@ test "memory event bus can unsubscribe subscriptions" {
     try bus.unsubscribe(subscription_id);
     try std.testing.expectEqual(@as(usize, 0), bus.subscriptionCount());
 }
-
-

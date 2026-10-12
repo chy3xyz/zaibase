@@ -120,5 +120,3 @@ test "deadline helpers are stable" {
     clock.sleepMs(5);
     try std.testing.expect(deadlineExceeded(clock, deadline));
 }
-
-

@@ -77,7 +77,10 @@ pub const ToolRunner = struct {
             return error.ToolValidationFailed;
         }
 
-        const started = (blk: { const io = std.Io.Threaded.global_single_threaded.*.io(); break :blk std.Io.Timestamp.now(io, .real).toMilliseconds(); });
+        const started = (blk: {
+            const io = std.Io.Threaded.global_single_threaded.*.io();
+            break :blk std.Io.Timestamp.now(io, .real).toMilliseconds();
+        });
         var fallback_sink = core.logging.sinks.Memory.init(self.allocator, 1);
         defer fallback_sink.deinit();
         var fallback_logger = core.logging.Logger.init(fallback_sink.asLogSink(), .silent);
@@ -104,7 +107,10 @@ pub const ToolRunner = struct {
         return .{
             .tool_id = try self.allocator.dupe(u8, definition.id),
             .output_json = output_json,
-            .duration_ms = @intCast((blk: { const io = std.Io.Threaded.global_single_threaded.*.io(); break :blk std.Io.Timestamp.now(io, .real).toMilliseconds(); }) - started),
+            .duration_ms = @intCast((blk: {
+                const io = std.Io.Threaded.global_single_threaded.*.io();
+                break :blk std.Io.Timestamp.now(io, .real).toMilliseconds();
+            }) - started),
         };
     }
 
@@ -116,7 +122,10 @@ pub const ToolRunner = struct {
         const host = self.script_host orelse return error.ScriptHostMissing;
         const spec = definition.script_spec orelse return error.ScriptSpecMissing;
 
-        const started = (blk: { const io = std.Io.Threaded.global_single_threaded.*.io(); break :blk std.Io.Timestamp.now(io, .real).toMilliseconds(); });
+        const started = (blk: {
+            const io = std.Io.Threaded.global_single_threaded.*.io();
+            break :blk std.Io.Timestamp.now(io, .real).toMilliseconds();
+        });
         var fallback_sink = core.logging.sinks.Memory.init(self.allocator, 1);
         defer fallback_sink.deinit();
         var fallback_logger = core.logging.Logger.init(fallback_sink.asLogSink(), .silent);
@@ -149,7 +158,10 @@ pub const ToolRunner = struct {
         return .{
             .tool_id = try self.allocator.dupe(u8, definition.id),
             .output_json = if (script_result.output_json) |value| try self.allocator.dupe(u8, value) else try self.allocator.dupe(u8, "null"),
-            .duration_ms = @intCast((blk: { const io = std.Io.Threaded.global_single_threaded.*.io(); break :blk std.Io.Timestamp.now(io, .real).toMilliseconds(); }) - started),
+            .duration_ms = @intCast((blk: {
+                const io = std.Io.Threaded.global_single_threaded.*.io();
+                break :blk std.Io.Timestamp.now(io, .real).toMilliseconds();
+            }) - started),
         };
     }
 
@@ -447,5 +459,3 @@ test "tool runner emits events and logs for native tool execution" {
     }
     try std.testing.expect(saw_tool_log);
 }
-
-

@@ -45,7 +45,7 @@ pub const Experience = struct {
     tags: []const []const u8 = &.{},
 
     pub fn clone(self: Experience, allocator: std.mem.Allocator) !Experience {
-        return .{
+        var cloned = Experience{
             .id = try allocator.dupe(u8, self.id),
             .action = try allocator.dupe(u8, self.action),
             .context_json = try allocator.dupe(u8, self.context_json),
@@ -53,8 +53,22 @@ pub const Experience = struct {
             .reward = self.reward,
             .detail = if (self.detail.len > 0) try allocator.dupe(u8, self.detail) else "",
             .ts_unix_ms = self.ts_unix_ms,
-            .tags = if (self.tags.len > 0) try allocator.dupe([]const u8, self.tags) else &.{},
+            .tags = &.{},
         };
+        errdefer cloned.deinit(allocator);
+
+        if (self.tags.len > 0) {
+            const tags = try allocator.alloc([]const u8, self.tags.len);
+            for (self.tags, 0..) |t, i| {
+                tags[i] = allocator.dupe(u8, t) catch |err| {
+                    for (tags[0..i]) |done| allocator.free(done);
+                    allocator.free(tags);
+                    return err;
+                };
+            }
+            cloned.tags = tags;
+        }
+        return cloned;
     }
 
     pub fn deinit(self: *Experience, allocator: std.mem.Allocator) void {

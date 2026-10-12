@@ -369,5 +369,3 @@ test "basic rules include structured details for enum violations" {
     try std.testing.expect(report.issues.items[0].details_json != null);
     try std.testing.expect(std.mem.indexOf(u8, report.issues.items[0].details_json.?, "\"allowed\":[\"openai\",\"anthropic\"]") != null);
 }
-
-

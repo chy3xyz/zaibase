@@ -106,7 +106,7 @@ fn sendStd(allocator: std.mem.Allocator, io: std.Io, request: HttpRequest) !Http
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
 
-    var headers: std.ArrayListUnmanaged(std.http.Header) = .{ .items = &[_]std.http.Header{}, .capacity = 0 };
+    var headers: std.ArrayListUnmanaged(std.http.Header) = .empty;
     defer headers.deinit(allocator);
     for (request.headers) |header| {
         try headers.append(allocator, .{
@@ -131,7 +131,7 @@ fn sendStd(allocator: std.mem.Allocator, io: std.Io, request: HttpRequest) !Http
     });
 
     return .{
-        .status_code = @intFromEnum(result.status),
+        .status_code = @backingInt(result.status),
         .body = try allocator.dupe(u8, writer.writer.buffer[0..writer.writer.end]),
     };
 }
@@ -166,5 +166,3 @@ test "native http client can use injected requester" {
     try std.testing.expectEqual(@as(u16, 201), response.status_code);
     try std.testing.expectEqualStrings("{\"ok\":true}", response.body);
 }
-
-

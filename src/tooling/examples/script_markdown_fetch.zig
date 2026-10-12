@@ -143,5 +143,3 @@ test "script markdown fetch supports command surface execution" {
         else => return error.UnexpectedEnvelopeVariant,
     }
 }
-
-

@@ -571,5 +571,3 @@ test "memory config change log stores copied entries" {
     try std.testing.expectEqual(@as(usize, 1), change_log.count());
     try std.testing.expectEqualStrings("gateway.port", change_log.entries.items[0].path);
 }
-
-

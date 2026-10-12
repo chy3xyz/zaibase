@@ -138,7 +138,8 @@ test "episodic memory stores and forgets" {
     defer mem.deinit();
 
     const entry = MemoryEntry{ .id = "m1", .key = "k", .value = "v" };
-    try mem.store(try entry.clone(std.testing.allocator));
+    // store() clones internally — pass a borrowed entry, never a clone
+    try mem.store(entry);
     try std.testing.expectEqual(@as(usize, 1), mem.count());
 }
 ```

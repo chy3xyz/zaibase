@@ -66,7 +66,6 @@ pub const RedactMode = core.logging.RedactMode;
 pub const RotatingFileSink = core.logging.sinks.RotatingFile;
 pub const RotatingFileSinkConfig = core.logging.RotatingFileSinkConfig;
 
-
 pub const Logger = core.logging.Logger;
 pub const LoggerOptions = core.logging.LoggerOptions;
 pub const TraceContext = core.logging.TraceContext;
@@ -214,5 +213,3 @@ test "framework module scaffold exports are available" {
     try std.testing.expectEqualStrings("servicekit", servicekit.MODULE_NAME);
     try std.testing.expectEqualStrings("CORE_INTERNAL_ERROR", core.error_model.code.CORE_INTERNAL_ERROR);
 }
-
-

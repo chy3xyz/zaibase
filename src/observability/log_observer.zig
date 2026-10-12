@@ -35,7 +35,9 @@ pub const LogObserver = struct {
     }
 
     pub fn record(self: *Self, topic: []const u8, payload_json: []const u8) void {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         self.record_count += 1;
         self.mutex.unlock();
         self.logger.child(self.subsystem()).info("observer event", &.{
@@ -45,7 +47,9 @@ pub const LogObserver = struct {
     }
 
     pub fn flush(self: *Self) void {
-        while (!self.mutex.tryLock()) { std.atomic.spinLoopHint(); }
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
         self.flush_count += 1;
         self.mutex.unlock();
         self.logger.flush();

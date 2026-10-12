@@ -399,5 +399,3 @@ test "workflow runner can submit async workflow task" {
     try std.testing.expect(summary.state.isTerminal());
     try std.testing.expectEqual(runtime.TaskState.succeeded, summary.state);
 }
-
-
