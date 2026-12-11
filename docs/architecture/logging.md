@@ -38,7 +38,7 @@ src/core/logging/
 ├── record.zig        # LogRecord struct + LogRecordKind
 ├── sink.zig          # LogSink vtable interface
 ├── logger.zig        # Logger + SubsystemLogger
-├── redact.zig        # RedactMode (basic)
+├── redact.zig        # RedactMode + secret-key detection
 └── sinks/
     ├── console.zig         # Console (stderr) sink
     ├── memory.zig          # Ring-buffer in-memory sink
@@ -104,6 +104,7 @@ pub const LogRecordKind = enum {
 pub const LogField = struct {
     key: []const u8,
     value: LogFieldValue,
+    sensitive: bool = false, // Redacted by the logger according to its RedactMode
 
     // Factory functions:
     pub fn string(key: []const u8, value: []const u8) LogField;
@@ -111,6 +112,8 @@ pub const LogField = struct {
     pub fn uint(key: []const u8, value: u64) LogField;
     pub fn float(key: []const u8, value: f64) LogField;
     pub fn boolean(key: []const u8, value: bool) LogField;
+    pub fn sensitiveString(key: []const u8, value: []const u8) LogField;
+    pub fn sensitiveValue(key: []const u8, value: LogFieldValue) LogField;
 };
 
 pub const LogFieldValue = union(enum) {
@@ -150,6 +153,12 @@ pub const LogSink = struct {
 var sink: LogSink = ...;
 var logger = Logger.init(sink, .info);
 defer logger.deinit();
+
+// With an explicit redaction policy:
+var strict = Logger.initWithOptions(sink, .{
+    .min_level = .info,
+    .redact_mode = .strict,
+});
 ```
 
 ### Logging Methods
@@ -177,7 +186,15 @@ var nested = sub.child("auth");  // subsystem = "http/auth"
 
 // Log with explicit record kind (for observability layer)
 sub.logKind(.err, .request, "TRACE_REQUEST", &.{});
+
+// Attach fields to every record of a child logger
+var scoped = logger.child("http").withField(LogField.string("request_id", "r-1"));
+scoped.info("handling", &.{LogField.string("path", "/health")});
 ```
+
+Attached fields are inherited by nested children and prepended to the
+per-call fields. At most `SubsystemLogger.max_extra_fields` (16) fields can
+be attached; the rest are dropped.
 
 ## Built-in Sinks
 
@@ -193,6 +210,11 @@ const ls = sink.asLogSink();
 ### Memory
 
 Ring-buffer sink for testing. Stores up to N records.
+
+Retained records **own** their payload: the sink copies message, subsystem and
+field values, so a record stays valid after the logging call returns. This is
+what makes logger-side redaction safe — a redacted record never points back
+into the caller's stack frame.
 
 ```zig
 var sink = Memory.init(allocator, 64);
@@ -240,6 +262,45 @@ Fan-out to multiple sinks. Owns a copy of the sink slice.
 const multi = try Multi.init(allocator, &.{ sink1.asLogSink(), sink2.asLogSink() });
 ```
 
+## Redaction
+
+Sensitive values are redacted by the `Logger` before a record reaches any sink,
+so every sink — console, file, in-memory — sees the redacted value.
+
+```zig
+pub const RedactMode = enum {
+    none,           // Log the value verbatim
+    full,           // Replace the value with "[REDACTED]"
+    partial_prefix, // Keep the first N characters, mask the tail
+    strict,         // "full" plus detection of secret-looking keys
+};
+```
+
+A field is treated as sensitive when either:
+
+- it was created with `LogField.sensitiveString` / `LogField.sensitiveValue`, or
+- the mode is `.strict` and the key looks like a secret.
+
+Key detection is segment based (`api_key`, `user.password`, `auth-token`),
+so unrelated names such as `token_count` are not masked.
+
+```zig
+var logger = Logger.initWithOptions(sink, .{ .min_level = .info, .redact_mode = .strict });
+
+logger.info("request", &.{
+    LogField.sensitiveString("project_root", "E:/secret/workspace"), // always redacted
+    LogField.string("api_key", "top-secret"),                        // detected by key
+    LogField.string("model", "gpt-5"),                               // logged verbatim
+});
+```
+
+Notes:
+
+- Only string payloads are replaced; numeric/boolean fields keep their value.
+- A record carries at most `Logger.max_fields` (64) fields — extra fields are
+  dropped rather than forwarded unredacted.
+- The default redaction mode is `.strict`.
+
 ## Observability Integration
 
 | Trace Type      | `LogRecordKind` | Sink Label          |
@@ -259,6 +320,6 @@ The `Logger` and sink types are **not** internally synchronized. In a multithrea
 
 ## Zig Version Compatibility
 
-Requires Zig 0.17.0+. The module uses `std.Io` APIs (Io.File, Io.Dir, Io.Timestamp) which were introduced in Zig 0.17. File sinks require an `std.Io` parameter for all I/O operations.
+Requires Zig 0.17.1+. The module uses `std.Io` APIs (Io.File, Io.Dir, Io.Timestamp) which were introduced in Zig 0.17. File sinks require an `std.Io` parameter for all I/O operations.
 
 ---

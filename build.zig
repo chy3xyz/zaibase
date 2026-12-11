@@ -45,18 +45,30 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_root_tests.step);
 
     // ── Example executables ────────────────────────────────────────
-    inline for (.{
-        .{ "logging-basic", "examples/logging_basic_demo.zig" },
-        .{ "logging-multi-sink", "examples/logging_multi_sink_demo.zig" },
-        .{ "logging-method-trace", "examples/logging_method_trace_demo.zig" },
-        .{ "logging-summary-trace", "examples/logging_summary_trace_demo.zig" },
-    }) |ex| {
-        const ex_name = ex[0];
-        const ex_path = ex[1];
+    // Every example is compiled by "zig build" so a stale example cannot
+    // silently rot against API changes.
+    const examples = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "logging-basic", .path = "examples/logging_basic_demo.zig" },
+        .{ .name = "logging-multi-sink", .path = "examples/logging_multi_sink_demo.zig" },
+        .{ .name = "logging-method-trace", .path = "examples/logging_method_trace_demo.zig" },
+        .{ .name = "logging-summary-trace", .path = "examples/logging_summary_trace_demo.zig" },
+        .{ .name = "logging-redaction", .path = "examples/logging_redaction_demo.zig" },
+        .{ .name = "business-services", .path = "examples/business_services_demo.zig" },
+        .{ .name = "repo-health-check", .path = "examples/repo_health_check_demo.zig" },
+        .{ .name = "script-markdown-fetch", .path = "examples/script_markdown_fetch_demo.zig" },
+        .{ .name = "tooling-observability", .path = "examples/tooling_observability_demo.zig" },
+        .{ .name = "workflow-observability", .path = "examples/workflow_observability_demo.zig" },
+        .{ .name = "mcp-tools", .path = "examples/mcp_tools_demo.zig" },
+        .{ .name = "swarm", .path = "examples/swarm_demo.zig" },
+        .{ .name = "improvement", .path = "examples/improvement_demo.zig" },
+        .{ .name = "agent-runtime", .path = "examples/agent_runtime_demo.zig" },
+    };
+
+    inline for (examples) |ex| {
         const exe_obj = b.addExecutable(.{
-            .name = ex_name,
+            .name = ex.name,
             .root_module = b.createModule(.{
-                .root_source_file = b.path(ex_path),
+                .root_source_file = b.path(ex.path),
                 .target = target,
                 .optimize = optimize,
             }),
@@ -67,6 +79,9 @@ pub fn build(b: *std.Build) void {
 
     // ── Format check ────────────────────────────────────────────────
     const fmt_step = b.step("fmt", "Check source formatting");
-    const fmt = b.addFmt(.{ .paths = b.pathList(&.{"src"}), .check = true });
+    const fmt = b.addFmt(.{
+        .paths = b.pathList(&.{ "src", "examples" }),
+        .check = true,
+    });
     fmt_step.dependOn(&fmt.step);
 }

@@ -25,10 +25,10 @@ jobs:
 
       # Caches the Zig global + local cache directories across runs
       # (OS is always part of the cache key).
-      - name: Set up Zig 0.17.0
+      - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v1
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       # Cheap checks first so failures surface fast.
       - name: Check formatting

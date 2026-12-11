@@ -10,7 +10,8 @@ pub const script_contract = @import("script_contract.zig");
 pub const script_host = @import("script_host.zig");
 pub const runtime = @import("runtime.zig");
 pub const adapters = @import("adapters/root.zig");
-pub const examples = @import("examples/root.zig");
+pub const bundled = @import("bundled/root.zig");
+pub const mcp = @import("mcp/root.zig");
 
 pub const ToolExecutionKind = tool_definition.ToolExecutionKind;
 pub const NativeToolHandler = tool_definition.NativeToolHandler;
@@ -28,9 +29,22 @@ pub const ScriptResult = script_contract.ScriptResult;
 pub const ScriptSpec = script_contract.ScriptSpec;
 pub const ToolingRuntime = runtime.ToolingRuntime;
 pub const CommandSurface = adapters.command_surface.CommandSurface;
-pub const RepoHealthCheckTool = examples.RepoHealthCheckTool;
-pub const ScriptMarkdownFetchTool = examples.ScriptMarkdownFetchTool;
-pub const ExampleServices = examples.ExampleServices;
+pub const RepoHealthCheckTool = bundled.RepoHealthCheckTool;
+pub const ScriptMarkdownFetchTool = bundled.ScriptMarkdownFetchTool;
+pub const ExampleServices = bundled.ExampleServices;
+pub const McpClient = mcp.McpClient;
+pub const McpServer = mcp.McpServer;
+pub const JsonRpcRequest = mcp.JsonRpcRequest;
+pub const JsonRpcResponse = mcp.JsonRpcResponse;
+pub const JsonRpcError = mcp.JsonRpcError;
+pub const McpToolDefinition = mcp.ToolDefinition;
+pub const McpTransportKind = mcp.Transport;
+pub const McpTransport = mcp.McpTransport;
+pub const McpToolHandler = mcp.ToolHandler;
+pub const McpInProcess = mcp.InProcess;
+pub const McpCallResult = mcp.McpCallResult;
+pub const McpLines = mcp.Lines;
+pub const McpStdio = mcp.Stdio;
 
 pub const ModuleStage = enum {
     scaffold,

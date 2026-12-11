@@ -2,7 +2,7 @@ const std = @import("std");
 const zaibase = @import("zaibase");
 
 pub fn main() !void {
-    var app_context = try zaibase.AppContext.init(std.heap.page_allocator, .{
+    var app_context = try zaibase.AppContext.init(std.heap.page_allocator, std.Io.Threaded.global_single_threaded.*.io(), .{
         .console_log_enabled = true,
     });
     defer app_context.deinit();
@@ -42,8 +42,7 @@ pub fn main() !void {
     });
     defer result.deinit(std.heap.page_allocator);
 
-    try std.Io.stdout().writeAll(result.output_json);
-    try std.Io.stdout().writeAll("\n");
+    const io = std.Io.Threaded.global_single_threaded.*.io();
+    try std.Io.File.stdout().writeStreamingAll(io, result.output_json);
+    try std.Io.File.stdout().writeStreamingAll(io, "\n");
 }
-
-

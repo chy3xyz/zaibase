@@ -1,4 +1,8 @@
 //! Agent Runtime — generic agent execution loop.
+//!
+//! The runtime tracks context usage against the configured ContextWindow and
+//! fires the on_compress callback when the usage ratio reaches the threshold;
+//! it never compresses on its own — the product layer decides what to drop.
 const std = @import("std");
 const llm = @import("llm_provider.zig");
 
@@ -44,6 +48,10 @@ pub const CallbackSurface = struct {
     on_thinking: ?*const fn (ctx: *anyopaque, thinking: bool) void = null,
     on_stream_delta: ?*const fn (ctx: *anyopaque, content: []const u8, done: bool) void = null,
     on_step: ?*const fn (ctx: *anyopaque, iteration: u32) void = null,
+    /// Called when context usage reaches the compression threshold.
+    /// The runtime never compresses by itself; the product layer decides
+    /// what to drop or summarize before the next iteration.
+    on_compress: ?*const fn (ctx: *anyopaque) void = null,
 
     pub fn toolProgress(self: CallbackSurface, tool_name: []const u8, started: bool) void {
         if (self.on_tool_progress) |cb| if (self.ctx) |c| cb(c, tool_name, started);
@@ -56,6 +64,9 @@ pub const CallbackSurface = struct {
     }
     pub fn step(self: CallbackSurface, iteration: u32) void {
         if (self.on_step) |cb| if (self.ctx) |c| cb(c, iteration);
+    }
+    pub fn compress(self: CallbackSurface) void {
+        if (self.on_compress) |cb| if (self.ctx) |c| cb(c);
     }
 };
 
@@ -79,15 +90,21 @@ pub const FallbackChain = struct {
     }
 };
 
+/// Errors a tool executor may report.
+pub const ToolExecutionError = error{
+    /// The executor rejected the call (e.g. unknown or invalid arguments).
+    ToolExecutionRejected,
+} || std.mem.Allocator.Error;
+
 pub const ToolExecutor = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
-        execute: *const fn (ptr: *anyopaque, tool_name: []const u8, arguments: []const u8) anyerror![]const u8,
+        execute: *const fn (ptr: *anyopaque, tool_name: []const u8, arguments: []const u8) ToolExecutionError![]const u8,
     };
 
-    pub fn execute(self: ToolExecutor, tool_name: []const u8, arguments: []const u8) ![]const u8 {
+    pub fn execute(self: ToolExecutor, tool_name: []const u8, arguments: []const u8) ToolExecutionError![]const u8 {
         return self.vtable.execute(self.ptr, tool_name, arguments);
     }
 };
@@ -101,11 +118,89 @@ pub const RuntimeConfig = struct {
     stream: bool = false,
 };
 
+/// Why an agent run stopped.
+pub const AgentStopReason = enum {
+    /// The provider returned a final answer.
+    completed,
+    /// The iteration budget was exhausted.
+    budget_exhausted,
+    /// Every provider failed.
+    provider_error,
+    /// A tool call failed.
+    tool_failed,
+
+    pub fn asText(self: AgentStopReason) []const u8 {
+        return switch (self) {
+            .completed => "completed",
+            .budget_exhausted => "budget_exhausted",
+            .provider_error => "provider_error",
+            .tool_failed => "tool_failed",
+        };
+    }
+};
+
+/// One tool invocation performed by the agent.
+pub const AgentToolInvocation = struct {
+    tool_name: []u8,
+    arguments: []u8,
+    result_json: []u8,
+
+    pub fn deinit(self: *AgentToolInvocation, allocator: std.mem.Allocator) void {
+        allocator.free(self.tool_name);
+        allocator.free(self.arguments);
+        allocator.free(self.result_json);
+    }
+};
+
+/// Input of an agent run.
+///
+/// The runtime never assembles prompts: messages and tool schemas are supplied
+/// by the caller, prompt assembly stays in the product layer.
+pub const AgentRunRequest = struct {
+    model: []const u8,
+    messages: []const Message,
+    tools: ?[]const llm.ToolSchema = null,
+    temperature: f32 = 0.7,
+    max_tokens: ?u32 = null,
+};
+
+/// Result of an agent run.
+pub const AgentRunResult = struct {
+    /// Final answer of the agent.
+    content: ?[]u8 = null,
+    /// Number of provider iterations that were executed.
+    iterations: u32 = 0,
+    usage: llm.TokenUsage = .{},
+    stop_reason: AgentStopReason = .completed,
+    /// Tool calls that were performed, in order.
+    tool_invocations: []AgentToolInvocation = &.{},
+
+    pub fn deinit(self: *AgentRunResult, allocator: std.mem.Allocator) void {
+        for (self.tool_invocations) |*invocation| invocation.deinit(allocator);
+        allocator.free(self.tool_invocations);
+        if (self.content) |content| allocator.free(content);
+    }
+};
+
+/// What one iteration of an agent run produced.
+const StepOutcome = enum {
+    /// Another iteration is needed (tool calls were executed).
+    retry,
+    /// The agent produced its final answer.
+    done,
+};
+
 pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
     provider: llm.LlmProvider,
     tool_executor: ?ToolExecutor = null,
+    /// Providers to try, in order, after the primary provider failed.
+    fallback: ?FallbackChain = null,
     config: RuntimeConfig,
+    /// Whether the fallback chain was already used for this run.
+    fallback_used: bool = false,
+
+    const Self = @This();
 
     pub fn init(allocator: std.mem.Allocator, provider: llm.LlmProvider, config: RuntimeConfig) AgentRuntime {
         return .{ .allocator = allocator, .provider = provider, .tool_executor = null, .config = config };
@@ -113,6 +208,213 @@ pub const AgentRuntime = struct {
 
     pub fn setToolExecutor(self: *AgentRuntime, executor: ToolExecutor) void {
         self.tool_executor = executor;
+    }
+
+    /// Set the providers that are tried, in order, when the primary provider fails.
+    pub fn setFallback(self: *AgentRuntime, chain: FallbackChain) void {
+        self.fallback = chain;
+        self.fallback_used = false;
+    }
+
+    /// Run the agent until it answers, the budget runs out or a provider fails.
+    pub fn run(self: *AgentRuntime, request: AgentRunRequest) !AgentRunResult {
+        var result = AgentRunResult{};
+        errdefer result.deinit(self.allocator);
+
+        var history: std.ArrayListUnmanaged(Message) = .empty;
+        defer history.deinit(self.allocator);
+
+        var owned_strings: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (owned_strings.items) |item| self.allocator.free(item);
+            owned_strings.deinit(self.allocator);
+        }
+
+        var owned_calls: std.ArrayListUnmanaged([]llm.ToolCall) = .empty;
+        defer {
+            for (owned_calls.items) |item| self.allocator.free(item);
+            owned_calls.deinit(self.allocator);
+        }
+
+        var invocations: std.ArrayListUnmanaged(AgentToolInvocation) = .empty;
+        errdefer {
+            for (invocations.items) |*invocation| invocation.deinit(self.allocator);
+            invocations.deinit(self.allocator);
+        }
+
+        for (request.messages) |message| {
+            try history.append(self.allocator, message);
+        }
+
+        while (true) {
+            if (self.config.budget.exhausted()) {
+                result.stop_reason = .budget_exhausted;
+                break;
+            }
+
+            self.config.budget.tick();
+            result.iterations += 1;
+            self.config.callbacks.step(result.iterations);
+
+            const outcome = try self.runIteration(
+                request,
+                &history,
+                &owned_strings,
+                &owned_calls,
+                &invocations,
+                &result,
+            );
+
+            if (outcome == .done) break;
+        }
+
+        result.tool_invocations = try invocations.toOwnedSlice(self.allocator);
+        return result;
+    }
+
+    /// Execute one provider iteration.
+    fn runIteration(
+        self: *AgentRuntime,
+        request: AgentRunRequest,
+        history: *std.ArrayListUnmanaged(Message),
+        owned_strings: *std.ArrayListUnmanaged([]u8),
+        owned_calls: *std.ArrayListUnmanaged([]llm.ToolCall),
+        invocations: *std.ArrayListUnmanaged(AgentToolInvocation),
+        result: *AgentRunResult,
+    ) !StepOutcome {
+        var response = self.provider.complete(.{
+            .model = request.model,
+            .messages = history.items,
+            .tools = request.tools,
+            .temperature = request.temperature,
+            .max_tokens = request.max_tokens,
+            .stream = false,
+        }) catch {
+            if (self.nextFallback()) |fallback_provider| {
+                self.provider = fallback_provider;
+                return .retry;
+            }
+            result.stop_reason = .provider_error;
+            return error.ProviderRequestFailed;
+        };
+        defer response.deinit();
+
+        result.usage.prompt_tokens += response.usage.prompt_tokens;
+        result.usage.completion_tokens += response.usage.completion_tokens;
+
+        // The context window tracks the prompt size: one estimate of the
+        // full history per iteration, so the product layer sees the growth
+        // of the conversation, not just the completions.
+        var history_tokens: u32 = 0;
+        for (history.items) |message| {
+            const len: u32 = if (message.content) |content| @intCast(content.len) else 0;
+            history_tokens += @max(1, (len + 3) / 4);
+        }
+        self.config.context_window.used_tokens = history_tokens;
+        if (self.config.context_window.needsCompression()) {
+            self.config.callbacks.compress();
+        }
+
+        const calls = response.tool_calls orelse &[_]llm.ToolCall{};
+        if (calls.len == 0) {
+            if (response.content) |text| {
+                result.content = try self.allocator.dupe(u8, text);
+            }
+            result.stop_reason = .completed;
+            return .done;
+        }
+
+        const assistant = try self.ownAssistantMessage(response, owned_strings, owned_calls);
+        try history.append(self.allocator, assistant);
+
+        for (calls) |call| {
+            self.config.callbacks.toolProgress(call.name, true);
+
+            const executor = self.tool_executor orelse {
+                self.config.callbacks.toolProgress(call.name, false);
+                result.stop_reason = .tool_failed;
+                return error.ToolExecutorMissing;
+            };
+
+            const arguments = try self.allocator.dupe(u8, call.arguments);
+            try owned_strings.append(self.allocator, arguments);
+
+            const output = executor.execute(call.name, arguments) catch {
+                self.config.callbacks.toolProgress(call.name, false);
+                result.stop_reason = .tool_failed;
+                return error.ToolExecutionFailed;
+            };
+
+            const output_copy = try self.allocator.dupe(u8, output);
+            try owned_strings.append(self.allocator, output_copy);
+            self.config.callbacks.toolProgress(call.name, false);
+
+            const call_id = try self.allocator.dupe(u8, call.id);
+            try owned_strings.append(self.allocator, call_id);
+
+            try history.append(self.allocator, .{
+                .role = .tool,
+                .content = output_copy,
+                .tool_call_id = call_id,
+            });
+
+            try invocations.append(self.allocator, .{
+                .tool_name = try self.allocator.dupe(u8, call.name),
+                .arguments = try self.allocator.dupe(u8, call.arguments),
+                .result_json = try self.allocator.dupe(u8, output),
+            });
+        }
+
+        return .retry;
+    }
+
+    /// Copy the assistant turn (content + tool calls) into owned storage.
+    fn ownAssistantMessage(
+        self: *AgentRuntime,
+        response: llm.CompletionResponse,
+        owned_strings: *std.ArrayListUnmanaged([]u8),
+        owned_calls: *std.ArrayListUnmanaged([]llm.ToolCall),
+    ) !Message {
+        var message = Message{ .role = .assistant };
+
+        if (response.content) |content| {
+            const dup = try self.allocator.dupe(u8, content);
+            try owned_strings.append(self.allocator, dup);
+            message.content = dup;
+        }
+
+        if (response.tool_calls) |calls| {
+            if (calls.len > 0) {
+                const dup_calls = try self.allocator.alloc(llm.ToolCall, calls.len);
+                for (calls, 0..) |call, index| {
+                    const id = try self.allocator.dupe(u8, call.id);
+                    try owned_strings.append(self.allocator, id);
+                    const name = try self.allocator.dupe(u8, call.name);
+                    try owned_strings.append(self.allocator, name);
+                    const arguments = try self.allocator.dupe(u8, call.arguments);
+                    try owned_strings.append(self.allocator, arguments);
+                    dup_calls[index] = .{ .id = id, .name = name, .arguments = arguments };
+                }
+                try owned_calls.append(self.allocator, dup_calls);
+                message.tool_calls = dup_calls;
+            }
+        }
+
+        return message;
+    }
+
+    /// Next provider of the fallback chain, if any.
+    fn nextFallback(self: *AgentRuntime) ?llm.LlmProvider {
+        if (self.fallback) |*chain| {
+            if (!self.fallback_used) {
+                self.fallback_used = true;
+                if (chain.current()) |provider| return provider;
+            }
+            if (chain.advance()) {
+                return chain.current();
+            }
+        }
+        return null;
     }
 };
 
@@ -139,4 +441,262 @@ test "CallbackSurface no-op when null" {
     cb.thinking(true);
     cb.streamDelta("hello", false);
     cb.step(1);
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+const MockResponse = struct {
+    content: ?[]const u8 = null,
+    tool_calls: []const llm.ToolCall = &.{},
+};
+
+const MockProvider = struct {
+    allocator: std.mem.Allocator,
+    responses: []const MockResponse,
+    index: usize = 0,
+    fail: bool = false,
+    seen_messages: usize = 0,
+
+    fn complete(ptr: *anyopaque, request: llm.CompletionRequest) anyerror!llm.CompletionResponse {
+        const self: *MockProvider = @ptrCast(@alignCast(ptr));
+        if (self.fail) return error.ProviderUnavailable;
+
+        self.seen_messages = request.messages.len;
+        const scripted = self.responses[@min(self.index, self.responses.len - 1)];
+        self.index += 1;
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+
+        const content: ?[]const u8 = if (scripted.content) |text|
+            try arena.allocator().dupe(u8, text)
+        else
+            null;
+
+        var calls: ?[]llm.ToolCall = null;
+        if (scripted.tool_calls.len > 0) {
+            const owned = try arena.allocator().alloc(llm.ToolCall, scripted.tool_calls.len);
+            for (scripted.tool_calls, 0..) |call, index| {
+                owned[index] = .{
+                    .id = try arena.allocator().dupe(u8, call.id),
+                    .name = try arena.allocator().dupe(u8, call.name),
+                    .arguments = try arena.allocator().dupe(u8, call.arguments),
+                };
+            }
+            calls = owned;
+        }
+
+        return .{
+            .content = content,
+            .tool_calls = calls,
+            .usage = .{ .prompt_tokens = 3, .completion_tokens = 5 },
+            .arena = arena,
+        };
+    }
+
+    fn completeStream(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) anyerror!llm.CompletionResponse {
+        _ = callback;
+        return complete(ptr, request);
+    }
+
+    fn name(_: *anyopaque) []const u8 {
+        return "mock";
+    }
+
+    fn deinit(_: *anyopaque) void {}
+
+    fn asProvider(self: *MockProvider) llm.LlmProvider {
+        return .{ .ptr = @ptrCast(self), .vtable = &.{
+            .complete = complete,
+            .completeStream = completeStream,
+            .name = name,
+            .deinit = deinit,
+        } };
+    }
+};
+
+const MockTool = struct {
+    calls: usize = 0,
+    result: []const u8 = "{\"ok\":true}",
+
+    fn execute(ptr: *anyopaque, tool_name: []const u8, arguments: []const u8) ToolExecutionError![]const u8 {
+        const self: *MockTool = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        _ = tool_name;
+        _ = arguments;
+        return self.result;
+    }
+
+    fn asExecutor(self: *MockTool) ToolExecutor {
+        return .{ .ptr = @ptrCast(self), .vtable = &.{ .execute = execute } };
+    }
+};
+
+test "agent runtime returns the provider answer" {
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{.{ .content = "final answer" }},
+    };
+
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{});
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "hello" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("final answer", result.content.?);
+    try std.testing.expectEqual(@as(u32, 1), result.iterations);
+    try std.testing.expectEqual(AgentStopReason.completed, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 3), result.usage.prompt_tokens);
+}
+
+test "agent runtime executes tool calls and continues" {
+    const calls = [_]llm.ToolCall{.{ .id = "c1", .name = "echo", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "done" },
+        },
+    };
+    var tool = MockTool{};
+
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{});
+    runtime.setToolExecutor(tool.asExecutor());
+
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "use a tool" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), tool.calls);
+    try std.testing.expectEqual(@as(u32, 2), result.iterations);
+    try std.testing.expectEqualStrings("done", result.content.?);
+    try std.testing.expectEqual(@as(usize, 1), result.tool_invocations.len);
+    try std.testing.expectEqualStrings("echo", result.tool_invocations[0].tool_name);
+}
+
+test "agent runtime stops when the iteration budget is exhausted" {
+    const calls = [_]llm.ToolCall{.{ .id = "c1", .name = "echo", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{.{ .tool_calls = &calls }},
+    };
+    var tool = MockTool{};
+
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{
+        .budget = .{ .max_iterations = 2 },
+    });
+    runtime.setToolExecutor(tool.asExecutor());
+
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "loop" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(AgentStopReason.budget_exhausted, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), result.iterations);
+    try std.testing.expectEqual(@as(usize, 2), tool.calls);
+}
+
+test "agent runtime falls back to the next provider" {
+    var primary = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{.{ .content = "never" }},
+        .fail = true,
+    };
+    var secondary = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{.{ .content = "from fallback" }},
+    };
+
+    var runtime = AgentRuntime.init(std.testing.allocator, primary.asProvider(), .{});
+    runtime.setFallback(.{ .providers = &.{secondary.asProvider()} });
+
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "hello" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("from fallback", result.content.?);
+    try std.testing.expectEqual(AgentStopReason.completed, result.stop_reason);
+}
+
+test "agent runtime fails when no provider can answer" {
+    var primary = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{.{ .content = "never" }},
+        .fail = true,
+    };
+
+    var runtime = AgentRuntime.init(std.testing.allocator, primary.asProvider(), .{});
+
+    try std.testing.expectError(error.ProviderRequestFailed, runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "hello" }},
+    }));
+}
+
+const CompressSpy = struct {
+    fires: usize = 0,
+
+    fn onCompress(ctx: *anyopaque) void {
+        const self: *CompressSpy = @ptrCast(@alignCast(ctx));
+        self.fires += 1;
+    }
+};
+
+test "agent runtime notifies the context window compression threshold" {
+    const calls = [_]llm.ToolCall{.{ .id = "c1", .name = "echo", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{
+            .{ .tool_calls = &calls },
+            .{ .tool_calls = &calls },
+            .{ .content = "done" },
+        },
+    };
+    var tool = MockTool{};
+    var spy = CompressSpy{};
+
+    // History is estimated at roughly 4 characters per token. The initial
+    // "loop" message is tiny, but after the first tool round the history
+    // grows past the 8-token window at a 0.5 threshold, so compression
+    // must fire on later iterations as the transcript keeps growing.
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{
+        .context_window = .{ .max_tokens = 8, .compression_threshold = 0.5 },
+        .callbacks = .{ .ctx = @ptrCast(&spy), .on_compress = CompressSpy.onCompress },
+    });
+    runtime.setToolExecutor(tool.asExecutor());
+
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "loop" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("done", result.content.?);
+    try std.testing.expectEqual(@as(u32, 15), result.usage.completion_tokens);
+    // Final history estimate: user "loop" + assistant tool call + tool result.
+    try std.testing.expectEqual(@as(u32, 9), runtime.config.context_window.used_tokens);
+    try std.testing.expectEqual(@as(usize, 2), spy.fires);
+}
+
+test "agent runtime fails when a tool call fails" {
+    const calls = [_]llm.ToolCall{.{ .id = "c1", .name = "echo", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{.{ .tool_calls = &calls }},
+    };
+
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{});
+
+    try std.testing.expectError(error.ToolExecutorMissing, runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "use a tool" }},
+    }));
 }

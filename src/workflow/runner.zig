@@ -72,38 +72,66 @@ pub const WorkflowRunner = struct {
             if (summary_trace) |*trace| trace.finishError(.system);
         }
 
-        for (workflow.steps) |step| {
-            switch (step) {
-                .command => |command_step| {
-                    const output = try self.executeCommand(command_step);
-                    if (result.last_output_json) |value| self.allocator.free(value);
-                    result.last_output_json = output;
-                },
-                .shell => |shell_step| {
-                    const output = try self.executeShell(shell_step);
-                    if (result.last_output_json) |value| self.allocator.free(value);
-                    result.last_output_json = output;
-                },
-                .emit_event => |event_step| {
-                    _ = try (self.event_bus orelse return error.EventBusNotConfigured).publish(event_step.topic, event_step.payload_json);
-                },
-                .retry => |retry_step| {
-                    const output = try self.executeRetry(retry_step);
-                    if (result.last_output_json) |value| self.allocator.free(value);
-                    result.last_output_json = output;
-                },
+        // Failure ledger: populated only when the workflow continues after a
+        // failing step (workflow.continue_on_error), mirroring the swarm's
+        // failed-agent ledger.
+        var failures: std.ArrayListUnmanaged(state.StepFailure) = .empty;
+        errdefer {
+            for (failures.items) |*failure| failure.deinit(self.allocator);
+            failures.deinit(self.allocator);
+        }
+
+        for (workflow.steps, 0..) |step, index| {
+            const step_result = self.executeStep(step) catch |err| {
+                if (!workflow.continue_on_error) {
+                    // The run is abandoned; release everything owned so far
+                    // (the failure ledger stays empty on this path).
+                    var abandoned = result;
+                    abandoned.failed = &.{};
+                    abandoned.deinit(self.allocator);
+                    return err;
+                }
+                try failures.append(self.allocator, .{
+                    .index = index,
+                    .error_name = try self.allocator.dupe(u8, @errorName(err)),
+                });
+                self.logInfo("workflow step failed", workflow.id, &.{
+                    framework.LogField.int("step_index", @intCast(index)),
+                    framework.LogField.string("error", @errorName(err)),
+                });
+                continue;
+            };
+            if (step_result) |output| {
+                if (result.last_output_json) |value| self.allocator.free(value);
+                result.last_output_json = output;
             }
             result.completed_steps += 1;
         }
 
-        result.status = .succeeded;
+        result.failed = try failures.toOwnedSlice(self.allocator);
+        result.status = if (result.failed.len > 0) .partial_succeeded else .succeeded;
         try self.emitEvent("workflow.completed", workflow.id, null);
         self.logInfo("workflow completed", workflow.id, &.{
             framework.LogField.int("completed_steps", @intCast(result.completed_steps)),
+            framework.LogField.int("failed_steps", @intCast(result.failed.len)),
         });
         if (method_trace) |*trace| trace.finishSuccess(result.last_output_json orelse "", false);
         if (summary_trace) |*trace| trace.finishSuccess();
         return result;
+    }
+
+    fn executeStep(self: *WorkflowRunner, step: step_types.WorkflowStep) !?[]u8 {
+        return switch (step) {
+            .command => |command_step| try self.executeCommand(command_step),
+            .shell => |shell_step| try self.executeShell(shell_step),
+            .emit_event => |event_step| blk: {
+                _ = try (self.event_bus orelse return error.EventBusNotConfigured).publish(event_step.topic, event_step.payload_json);
+                // Event steps emit a side effect but do not become the
+                // workflow's last output.
+                break :blk null;
+            },
+            .retry => |retry_step| try self.executeRetry(retry_step),
+        };
     }
 
     pub fn submit(self: *WorkflowRunner, workflow: definition.WorkflowDefinition) !framework.TaskAccepted {
@@ -398,4 +426,120 @@ test "workflow runner can submit async workflow task" {
     defer summary.deinit(std.testing.allocator);
     try std.testing.expect(summary.state.isTerminal());
     try std.testing.expectEqual(runtime.TaskState.succeeded, summary.state);
+}
+
+test "workflow runner continues after failing step with continue_on_error" {
+    const Demo = struct {
+        fn call(_: *const app.CommandContext) anyerror![]u8 {
+            return std.testing.allocator.dupe(u8, "{\"ok\":true}");
+        }
+    };
+
+    var app_context = try runtime.AppContext.init(std.testing.allocator, std.Io.Threaded.global_single_threaded.*.io(), .{
+        .console_log_enabled = false,
+    });
+    defer app_context.deinit();
+    try app_context.command_registry.register(.{
+        .id = "demo.isolated",
+        .method = "demo.isolated",
+        .handler = Demo.call,
+    });
+
+    var effects_runtime = effects.EffectsRuntime.init(.{});
+    var runner = WorkflowRunner.init(
+        std.testing.allocator,
+        app_context.makeDispatcher(),
+        &effects_runtime,
+        app_context.logger,
+        app_context.eventBus(),
+        app_context.task_runner,
+    );
+
+    const steps = [_]step_types.WorkflowStep{
+        .{ .command = .{ .method = "demo.isolated" } },
+        // Unregistered method: the dispatcher rejects it and the step fails.
+        .{ .command = .{ .method = "demo.missing" } },
+        .{ .command = .{ .method = "demo.isolated" } },
+    };
+    var result = try runner.run(.{
+        .id = "workflow.isolated",
+        .continue_on_error = true,
+        .steps = steps[0..],
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(state.WorkflowStatus.partial_succeeded, result.status);
+    try std.testing.expectEqual(@as(usize, 2), result.completed_steps);
+    try std.testing.expectEqual(@as(usize, 1), result.failed.len);
+    try std.testing.expectEqual(@as(usize, 1), result.failed[0].index);
+    try std.testing.expectEqualStrings("WorkflowStepFailed", result.failed[0].error_name);
+    try std.testing.expectEqualStrings("{\"ok\":true}", result.last_output_json.?);
+}
+
+test "workflow runner aborts on failing step by default" {
+    var app_context = try runtime.AppContext.init(std.testing.allocator, std.Io.Threaded.global_single_threaded.*.io(), .{
+        .console_log_enabled = false,
+    });
+    defer app_context.deinit();
+
+    var effects_runtime = effects.EffectsRuntime.init(.{});
+    var runner = WorkflowRunner.init(
+        std.testing.allocator,
+        app_context.makeDispatcher(),
+        &effects_runtime,
+        app_context.logger,
+        app_context.eventBus(),
+        app_context.task_runner,
+    );
+
+    const steps = [_]step_types.WorkflowStep{
+        // Unregistered method: fails without continue_on_error.
+        .{ .command = .{ .method = "demo.missing" } },
+    };
+
+    try std.testing.expectError(error.WorkflowStepFailed, runner.run(.{
+        .id = "workflow.abort",
+        .steps = steps[0..],
+    }));
+}
+
+test "workflow runner releases outputs when aborting after a successful step" {
+    const Demo = struct {
+        fn call(_: *const app.CommandContext) anyerror![]u8 {
+            return std.testing.allocator.dupe(u8, "{\"ok\":true}");
+        }
+    };
+
+    var app_context = try runtime.AppContext.init(std.testing.allocator, std.Io.Threaded.global_single_threaded.*.io(), .{
+        .console_log_enabled = false,
+    });
+    defer app_context.deinit();
+    try app_context.command_registry.register(.{
+        .id = "demo.release",
+        .method = "demo.release",
+        .handler = Demo.call,
+    });
+
+    var effects_runtime = effects.EffectsRuntime.init(.{});
+    var runner = WorkflowRunner.init(
+        std.testing.allocator,
+        app_context.makeDispatcher(),
+        &effects_runtime,
+        app_context.logger,
+        app_context.eventBus(),
+        app_context.task_runner,
+    );
+
+    const steps = [_]step_types.WorkflowStep{
+        .{ .command = .{ .method = "demo.release" } },
+        // Unregistered method: fails while continue_on_error stays false.
+        .{ .command = .{ .method = "demo.missing" } },
+    };
+
+    // std.testing.allocator reports the leak of last_output_json if the
+    // abandoned run is not released on the error path.
+    try std.testing.expectError(error.WorkflowStepFailed, runner.run(.{
+        .id = "workflow.release",
+        .steps = steps[0..],
+    }));
 }

@@ -10,6 +10,7 @@ pub const WorkflowDefinition = definition.WorkflowDefinition;
 pub const WorkflowStep = step_types.WorkflowStep;
 pub const WorkflowStatus = state.WorkflowStatus;
 pub const WorkflowRunResult = state.WorkflowRunResult;
+pub const StepFailure = state.StepFailure;
 pub const WorkflowRunner = runner.WorkflowRunner;
 
 pub const ModuleStage = enum {

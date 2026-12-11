@@ -33,9 +33,11 @@ logger.info("hello zaibase", &.{});
 
 | Document | Covers |
 |----------|--------|
-| `architecture/logging.md` | LogLevel, LogRecord, LogField, logger API, all sink types, observability integration |
+| `architecture/logging.md` | LogLevel, LogRecord, LogField, logger API, redaction, all sink types, observability integration |
 | `architecture/memory.md` | MemoryStore vtable, MemoryEntry, MemoryQuery, EpisodicMemory |
-| `architecture/evolution.md` | Experience, ExperienceOutcome, NativeExperienceStore, SimpleLearner, Insight |
+| `architecture/evolution.md` | Experience, ExperienceOutcome, NativeExperienceStore, SimpleLearner, Insight, self-improvement loop |
+| `architecture/agentkit.md` | Provider interface, agent execution loop, swarm coordination |
+| `architecture/tooling.md` | Tool registry, tool runner, script host, MCP client/server |
 
 ## Project
 

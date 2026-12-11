@@ -19,6 +19,9 @@
 - `repo_health_check_demo.zig`
 - `script_markdown_fetch_demo.zig`
 - `business_services_demo.zig`
+- `swarm_demo.zig`
+- `improvement_demo.zig`
+- `agent_runtime_demo.zig`
 
 ## 日志示例分层
 
@@ -65,6 +68,23 @@ zig build test
 - 返回结构化 JSON 结果，供 direct tool 或 command surface 复用
 
 这个示例本身也附带 direct tool + command surface 的测试，可作为后续 script-backed tool 的最小模板。
+
+## agent-runtime
+
+`agent_runtime_demo.zig` 演示 agent runtime 的最小闭环：
+
+- 用 `EchoProvider` 脚本化模型：第一步要求 tool call，第二步给出最终回答
+- 通过 `ToolExecutor` vtable 注入本地 `weather.get` tool
+- `AgentRuntime.run` 执行 tool、回填结果、再次询问直到得到答案
+- 输出 tool invocations、迭代次数、stop_reason 与最终回答
+- 配置小容量 `ContextWindow` 并注册 `on_compress` 回调，演示上下文压力通知（compress_events）
+
+运行方式：
+
+```bash
+zig build
+./zig-out/bin/agent-runtime
+```
 
 ## business-services-demo
 

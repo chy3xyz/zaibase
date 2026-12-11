@@ -2,7 +2,7 @@ const std = @import("std");
 const zaibase = @import("zaibase");
 
 pub fn main() !void {
-    var app_context = try zaibase.AppContext.init(std.heap.page_allocator, .{
+    var app_context = try zaibase.AppContext.init(std.heap.page_allocator, std.Io.Threaded.global_single_threaded.*.io(), .{
         .console_log_enabled = true,
     });
     defer app_context.deinit();
@@ -20,12 +20,12 @@ pub fn main() !void {
     });
     defer tooling_runtime.deinit();
 
-    var services = zaibase.tooling.examples.business_services_demo.ExampleServices{
+    var services = zaibase.tooling.bundled.business_services_demo.ExampleServices{
         .framework_context = &app_context,
         .tooling_runtime = tooling_runtime,
         .project_root = ".",
     };
-    try zaibase.tooling.examples.business_services_demo.registerCommands(app_context.command_registry, &services);
+    try zaibase.tooling.bundled.business_services_demo.registerCommands(app_context.command_registry, &services);
 
     var dispatcher = app_context.makeDispatcher();
     var envelope = try dispatcher.dispatch(.{
@@ -44,11 +44,10 @@ pub fn main() !void {
 
     if (envelope.result) |result| switch (result) {
         .success_json => |json| {
-            try std.Io.stdout().writeAll(json);
-            try std.Io.stdout().writeAll("\n");
+            const io = std.Io.Threaded.global_single_threaded.*.io();
+            try std.Io.File.stdout().writeStreamingAll(io, json);
+            try std.Io.File.stdout().writeStreamingAll(io, "\n");
         },
         else => {},
     };
 }
-
-

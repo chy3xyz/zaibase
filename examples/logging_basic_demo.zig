@@ -10,5 +10,3 @@ pub fn main() !void {
         zaibase.LogField.boolean("ok", true),
     });
 }
-
-

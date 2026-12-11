@@ -129,6 +129,38 @@ pub const NativeExperienceStore = struct {
         for (self.entries.items) |*e| e.deinit(self.allocator);
         self.entries.clearRetainingCapacity();
     }
+
+    /// Expose the store through the erased `ExperienceStore` interface.
+    pub fn asExperienceStore(self: *Self) ExperienceStore {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    const vtable = ExperienceStore.VTable{
+        .record = recordErased,
+        .recent = recentErased,
+        .count = countErased,
+        .clear = clearErased,
+    };
+
+    fn recordErased(ptr: *anyopaque, exp: Experience) anyerror!void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.record(exp);
+    }
+
+    fn recentErased(ptr: *anyopaque, allocator: std.mem.Allocator, limit: usize) anyerror![]Experience {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.recent(allocator, limit);
+    }
+
+    fn countErased(ptr: *anyopaque) usize {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.count();
+    }
+
+    fn clearErased(ptr: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.clear();
+    }
 };
 
 /// Vtable interface for ExperienceStore (can be swapped for persistent backends).
@@ -190,4 +222,24 @@ test "NativeExperienceStore ring-buffer" {
     try std.testing.expectEqual(@as(usize, 3), recent.len);
     try std.testing.expectEqualStrings("e4", recent[2].id); // newest
     try std.testing.expectEqualStrings("e2", recent[0].id); // oldest in window
+}
+
+test "NativeExperienceStore erases to ExperienceStore" {
+    var native = NativeExperienceStore.init(std.testing.allocator, 4);
+    defer native.deinit();
+
+    var store = native.asExperienceStore();
+    try store.record(.{ .id = "e1", .action = "a", .context_json = "{}", .outcome = .success, .reward = 1.0 });
+    try std.testing.expectEqual(@as(usize, 1), store.count());
+
+    const recent = try store.recent(std.testing.allocator, 10);
+    defer {
+        for (recent) |*e| e.deinit(std.testing.allocator);
+        std.testing.allocator.free(recent);
+    }
+    try std.testing.expectEqual(@as(usize, 1), recent.len);
+    try std.testing.expectEqualStrings("e1", recent[0].id);
+
+    store.clear();
+    try std.testing.expectEqual(@as(usize, 0), store.count());
 }

@@ -4,6 +4,8 @@
 pub const LogField = struct {
     key: []const u8,
     value: LogFieldValue,
+    /// Marks the value as sensitive so the logger can redact it.
+    sensitive: bool = false,
 
     pub fn string(key: []const u8, val: []const u8) LogField {
         return .{ .key = key, .value = .{ .string = val } };
@@ -27,6 +29,21 @@ pub const LogField = struct {
 
     pub fn err(key: []const u8, val: anyerror) LogField {
         return .{ .key = key, .value = .{ .err = val } };
+    }
+
+    /// A string field explicitly marked as sensitive.
+    ///
+    /// The logger redacts it according to the logger's `RedactMode`.
+    pub fn sensitiveString(key: []const u8, val: []const u8) LogField {
+        return .{ .key = key, .value = .{ .string = val }, .sensitive = true };
+    }
+
+    /// A non-string field explicitly marked as sensitive.
+    ///
+    /// Only string payloads carry redactable content; other value types are
+    /// flagged for downstream consumers but keep their original value.
+    pub fn sensitiveValue(key: []const u8, val: LogFieldValue) LogField {
+        return .{ .key = key, .value = val, .sensitive = true };
     }
 };
 

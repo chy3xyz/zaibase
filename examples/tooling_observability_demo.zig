@@ -2,7 +2,7 @@ const std = @import("std");
 const zaibase = @import("zaibase");
 
 pub fn main() !void {
-    var app_context = try zaibase.AppContext.init(std.heap.page_allocator, .{
+    var app_context = try zaibase.AppContext.init(std.heap.page_allocator, std.Io.Threaded.global_single_threaded.*.io(), .{
         .console_log_enabled = true,
     });
     defer app_context.deinit();
@@ -35,5 +35,3 @@ pub fn main() !void {
     });
     defer result.deinit(std.heap.page_allocator);
 }
-
-
