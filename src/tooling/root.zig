@@ -48,9 +48,11 @@ pub const McpStdio = mcp.Stdio;
 
 pub const ModuleStage = enum {
     scaffold,
+    evolving,
+    stable,
 };
 
-pub const MODULE_STAGE: ModuleStage = .scaffold;
+pub const MODULE_STAGE: ModuleStage = .evolving;
 
 test {
     std.testing.refAllDecls(@This());
@@ -58,6 +60,6 @@ test {
 
 test "tooling scaffold exports are stable" {
     try std.testing.expectEqualStrings("tooling", MODULE_NAME);
-    try std.testing.expect(MODULE_STAGE == .scaffold);
+    try std.testing.expect(MODULE_STAGE == .evolving);
     try std.testing.expectEqualStrings("native_zig", ToolExecutionKind.native_zig.asText());
 }

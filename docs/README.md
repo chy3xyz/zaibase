@@ -36,8 +36,9 @@ logger.info("hello zaibase", &.{});
 | `architecture/logging.md` | LogLevel, LogRecord, LogField, logger API, redaction, all sink types, observability integration |
 | `architecture/memory.md` | MemoryStore vtable, MemoryEntry, MemoryQuery, EpisodicMemory |
 | `architecture/evolution.md` | Experience, ExperienceOutcome, NativeExperienceStore, SimpleLearner, Insight, self-improvement loop |
-| `architecture/agentkit.md` | Provider interface, agent execution loop, swarm coordination |
+| `architecture/agentkit.md` | Provider interface, streaming/retries, agent execution loop, swarm coordination (cancellation, snapshots/resume, concurrency caps, nested teams), RAG |
 | `architecture/tooling.md` | Tool registry, tool runner, script host, MCP client/server |
+| `architecture/workflow.md` | Workflow steps, failure isolation, checkpoint persistence and resume |
 
 ## Project
 

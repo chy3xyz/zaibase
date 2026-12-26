@@ -8,13 +8,15 @@ pub const security = @import("security/root.zig");
 
 pub const ModuleStage = enum {
     scaffold,
+    evolving,
+    stable,
 };
 
-pub const MODULE_STAGE: ModuleStage = .scaffold;
+pub const MODULE_STAGE: ModuleStage = .evolving;
 
 test "core scaffold exports are stable" {
     try std.testing.expectEqualStrings("core", MODULE_NAME);
-    try std.testing.expect(MODULE_STAGE == .scaffold);
+    try std.testing.expect(MODULE_STAGE == .evolving);
     try std.testing.expectEqualStrings(
         "CORE_INTERNAL_ERROR",
         error_model.code.CORE_INTERNAL_ERROR,

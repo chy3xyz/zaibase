@@ -90,6 +90,16 @@ pub const FallbackChain = struct {
     }
 };
 
+/// Errors an agent run may report.
+pub const AgentRunError = error{
+    /// Every provider in the chain failed (or the only provider failed).
+    ProviderRequestFailed,
+    /// A provider requested a tool call but no tool executor is configured.
+    ToolExecutorMissing,
+    /// The configured tool executor failed a tool call.
+    ToolExecutionFailed,
+} || std.mem.Allocator.Error;
+
 /// Errors a tool executor may report.
 pub const ToolExecutionError = error{
     /// The executor rejected the call (e.g. unknown or invalid arguments).
@@ -190,6 +200,16 @@ const StepOutcome = enum {
     done,
 };
 
+/// Bridges the provider stream callback onto the runtime CallbackSurface.
+const StreamBridge = struct {
+    callbacks: CallbackSurface,
+
+    fn onDelta(ctx: *anyopaque, content: []const u8, done: bool) void {
+        const self: *StreamBridge = @ptrCast(@alignCast(ctx));
+        self.callbacks.streamDelta(content, done);
+    }
+};
+
 pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
     provider: llm.LlmProvider,
@@ -217,7 +237,7 @@ pub const AgentRuntime = struct {
     }
 
     /// Run the agent until it answers, the budget runs out or a provider fails.
-    pub fn run(self: *AgentRuntime, request: AgentRunRequest) !AgentRunResult {
+    pub fn run(self: *AgentRuntime, request: AgentRunRequest) AgentRunError!AgentRunResult {
         var result = AgentRunResult{};
         errdefer result.deinit(self.allocator);
 
@@ -281,15 +301,16 @@ pub const AgentRuntime = struct {
         owned_calls: *std.ArrayListUnmanaged([]llm.ToolCall),
         invocations: *std.ArrayListUnmanaged(AgentToolInvocation),
         result: *AgentRunResult,
-    ) !StepOutcome {
-        var response = self.provider.complete(.{
+    ) AgentRunError!StepOutcome {
+        var stream_bridge = StreamBridge{ .callbacks = self.config.callbacks };
+        var response = self.callProvider(.{
             .model = request.model,
             .messages = history.items,
             .tools = request.tools,
             .temperature = request.temperature,
             .max_tokens = request.max_tokens,
-            .stream = false,
-        }) catch {
+            .stream = self.config.stream,
+        }, &stream_bridge) catch {
             if (self.nextFallback()) |fallback_provider| {
                 self.provider = fallback_provider;
                 return .retry;
@@ -403,6 +424,18 @@ pub const AgentRuntime = struct {
         return message;
     }
 
+    /// Call the active provider, streaming deltas through `bridge` when
+    /// `config.stream` is enabled.
+    fn callProvider(self: *AgentRuntime, request: llm.CompletionRequest, bridge: *StreamBridge) llm.ProviderError!llm.CompletionResponse {
+        if (self.config.stream) {
+            return self.provider.completeStream(request, .{
+                .ctx = @ptrCast(bridge),
+                .on_delta = StreamBridge.onDelta,
+            });
+        }
+        return self.provider.complete(request);
+    }
+
     /// Next provider of the fallback chain, if any.
     fn nextFallback(self: *AgentRuntime) ?llm.LlmProvider {
         if (self.fallback) |*chain| {
@@ -456,12 +489,14 @@ const MockProvider = struct {
     index: usize = 0,
     fail: bool = false,
     seen_messages: usize = 0,
+    seen_stream: bool = false,
 
-    fn complete(ptr: *anyopaque, request: llm.CompletionRequest) anyerror!llm.CompletionResponse {
+    fn complete(ptr: *anyopaque, request: llm.CompletionRequest) llm.ProviderError!llm.CompletionResponse {
         const self: *MockProvider = @ptrCast(@alignCast(ptr));
-        if (self.fail) return error.ProviderUnavailable;
+        if (self.fail) return error.ProviderFailure;
 
         self.seen_messages = request.messages.len;
+        self.seen_stream = request.stream;
         const scripted = self.responses[@min(self.index, self.responses.len - 1)];
         self.index += 1;
 
@@ -494,9 +529,12 @@ const MockProvider = struct {
         };
     }
 
-    fn completeStream(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) anyerror!llm.CompletionResponse {
-        _ = callback;
-        return complete(ptr, request);
+    fn completeStream(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) llm.ProviderError!llm.CompletionResponse {
+        var response = try complete(ptr, request);
+        errdefer response.deinit();
+        if (response.content) |text| callback.on_delta(callback.ctx, text, false);
+        callback.on_delta(callback.ctx, "", true);
+        return response;
     }
 
     fn name(_: *anyopaque) []const u8 {
@@ -699,4 +737,42 @@ test "agent runtime fails when a tool call fails" {
         .model = "test-model",
         .messages = &.{.{ .role = .user, .content = "use a tool" }},
     }));
+}
+
+const StreamSpy = struct {
+    buffer: std.Io.Writer.Allocating,
+    done_calls: usize = 0,
+
+    fn onDelta(ctx: *anyopaque, content: []const u8, done: bool) void {
+        const self: *StreamSpy = @ptrCast(@alignCast(ctx));
+        if (done) {
+            self.done_calls += 1;
+            return;
+        }
+        self.buffer.writer.writeAll(content) catch {};
+    }
+};
+
+test "agent runtime streams provider deltas through callbacks when configured" {
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{.{ .content = "streamed answer" }},
+    };
+    var spy = StreamSpy{ .buffer = std.Io.Writer.Allocating.init(std.testing.allocator) };
+    defer spy.buffer.deinit();
+
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{
+        .stream = true,
+        .callbacks = .{ .ctx = @ptrCast(&spy), .on_stream_delta = StreamSpy.onDelta },
+    });
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "hello" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("streamed answer", result.content.?);
+    try std.testing.expectEqualStrings("streamed answer", spy.buffer.written());
+    try std.testing.expectEqual(@as(usize, 1), spy.done_calls);
+    try std.testing.expect(provider.seen_stream);
 }

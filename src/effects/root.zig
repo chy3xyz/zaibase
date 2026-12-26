@@ -32,15 +32,21 @@ pub const HttpMethod = http_client.HttpMethod;
 pub const HttpHeader = http_client.HttpHeader;
 pub const HttpRequest = http_client.HttpRequest;
 pub const HttpResponse = http_client.HttpResponse;
+pub const HttpStreamStatus = http_client.HttpStreamStatus;
+pub const StreamSink = http_client.StreamSink;
+pub const StreamSinkError = http_client.StreamSinkError;
+pub const HttpStreamError = http_client.HttpStreamError;
 pub const HttpClient = http_client.HttpClient;
 pub const NativeHttpClient = http_client.NativeHttpClient;
 pub const EffectsRuntime = runtime.EffectsRuntime;
 
 pub const ModuleStage = enum {
     scaffold,
+    evolving,
+    stable,
 };
 
-pub const MODULE_STAGE: ModuleStage = .scaffold;
+pub const MODULE_STAGE: ModuleStage = .evolving;
 
 test {
     std.testing.refAllDecls(@This());
@@ -48,7 +54,7 @@ test {
 
 test "effects scaffold exports are stable" {
     try std.testing.expectEqualStrings("effects", MODULE_NAME);
-    try std.testing.expect(MODULE_STAGE == .scaffold);
+    try std.testing.expect(MODULE_STAGE == .evolving);
     try std.testing.expectEqualStrings("failed", EffectStatus.failed.asText());
     try std.testing.expectEqualStrings("timeout", EffectErrorCategory.timeout.asText());
     try std.testing.expectEqualStrings("native", NativeProcessRunner.runnerName());

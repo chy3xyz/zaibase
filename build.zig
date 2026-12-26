@@ -62,6 +62,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "swarm", .path = "examples/swarm_demo.zig" },
         .{ .name = "improvement", .path = "examples/improvement_demo.zig" },
         .{ .name = "agent-runtime", .path = "examples/agent_runtime_demo.zig" },
+        .{ .name = "rag", .path = "examples/rag_demo.zig" },
+        .{ .name = "workflow-persistence", .path = "examples/workflow_persistence_demo.zig" },
     };
 
     inline for (examples) |ex| {

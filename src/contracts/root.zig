@@ -6,13 +6,15 @@ pub const capability_manifest = @import("capability_manifest.zig");
 
 pub const ModuleStage = enum {
     scaffold,
+    evolving,
+    stable,
 };
 
-pub const MODULE_STAGE: ModuleStage = .scaffold;
+pub const MODULE_STAGE: ModuleStage = .evolving;
 
 test "contracts scaffold exports are stable" {
     try std.testing.expectEqualStrings("contracts", MODULE_NAME);
-    try std.testing.expect(MODULE_STAGE == .scaffold);
+    try std.testing.expect(MODULE_STAGE == .evolving);
 
     const accepted = envelope.TaskAccepted{
         .task_id = "task_01",

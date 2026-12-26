@@ -106,12 +106,12 @@ pub const EchoProvider = struct {
         self.deinitialized = true;
     }
 
-    fn completeErased(ptr: *anyopaque, request: llm.CompletionRequest) anyerror!llm.CompletionResponse {
+    fn completeErased(ptr: *anyopaque, request: llm.CompletionRequest) llm.ProviderError!llm.CompletionResponse {
         const self: *Self = @ptrCast(@alignCast(ptr));
         return self.complete(request);
     }
 
-    fn completeStreamErased(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) anyerror!llm.CompletionResponse {
+    fn completeStreamErased(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) llm.ProviderError!llm.CompletionResponse {
         const self: *Self = @ptrCast(@alignCast(ptr));
         return self.completeStream(request, callback);
     }

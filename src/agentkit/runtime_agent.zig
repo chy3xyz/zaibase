@@ -12,11 +12,15 @@ const swarm = @import("swarm.zig");
 
 /// Builds the conversation for one swarm task.
 ///
-/// The returned slice is owned by the caller: the adapter releases the
-/// messages (and their string content) once the run finished.
+/// Provide `build` (task only) or `build_with_context` (full `SwarmContext`:
+/// `previous_output`, `round`, `role` and the shared blackboard). When both are
+/// set, `build_with_context` wins. The returned slice is owned by the caller:
+/// the adapter releases the messages (and their string content) once the run
+/// finished.
 pub const MessageBuilder = struct {
     ctx: ?*anyopaque = null,
-    build: *const fn (ctx: ?*anyopaque, task: swarm.SwarmTask, allocator: std.mem.Allocator) anyerror![]runtime_mod.Message,
+    build: ?*const fn (ctx: ?*anyopaque, task: swarm.SwarmTask, allocator: std.mem.Allocator) anyerror![]runtime_mod.Message = null,
+    build_with_context: ?*const fn (ctx: ?*anyopaque, swarm_ctx: *const swarm.SwarmContext, allocator: std.mem.Allocator) anyerror![]runtime_mod.Message = null,
 };
 
 /// A swarm agent backed by an agent runtime.
@@ -56,7 +60,15 @@ pub const RuntimeAgent = struct {
     fn run(ptr: *anyopaque, ctx: *const swarm.SwarmContext) anyerror![]u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
-        const messages = try self.builder.build(self.builder.ctx, ctx.task, self.allocator);
+        const messages = blk: {
+            if (self.builder.build_with_context) |build_context| {
+                break :blk try build_context(self.builder.ctx, ctx, self.allocator);
+            }
+            if (self.builder.build) |build| {
+                break :blk try build(self.builder.ctx, ctx.task, self.allocator);
+            }
+            return error.MessageBuilderMissing;
+        };
         defer {
             for (messages) |message| {
                 if (message.content) |content| self.allocator.free(content);
@@ -82,7 +94,7 @@ const MockProvider = struct {
     allocator: std.mem.Allocator,
     answer: []const u8 = "runtime answer",
 
-    fn complete(ptr: *anyopaque, request: llm.CompletionRequest) anyerror!llm.CompletionResponse {
+    fn complete(ptr: *anyopaque, request: llm.CompletionRequest) llm.ProviderError!llm.CompletionResponse {
         const self: *MockProvider = @ptrCast(@alignCast(ptr));
         _ = request;
 
@@ -96,7 +108,7 @@ const MockProvider = struct {
         };
     }
 
-    fn completeStream(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) anyerror!llm.CompletionResponse {
+    fn completeStream(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) llm.ProviderError!llm.CompletionResponse {
         _ = callback;
         return complete(ptr, request);
     }
@@ -172,4 +184,100 @@ test "runtime agent reports an empty answer when the provider stays silent" {
 
     try std.testing.expectEqual(@as(usize, 1), result.outputs.len);
     try std.testing.expectEqualStrings("", result.outputs[0].content);
+}
+
+const EchoMessagesProvider = struct {
+    allocator: std.mem.Allocator,
+
+    fn complete(ptr: *anyopaque, request: llm.CompletionRequest) llm.ProviderError!llm.CompletionResponse {
+        const self: *EchoMessagesProvider = @ptrCast(@alignCast(ptr));
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        var content: []const u8 = "";
+        if (request.messages.len > 0) {
+            content = try arena.allocator().dupe(u8, request.messages[request.messages.len - 1].content orelse "");
+        }
+        return .{
+            .content = content,
+            .usage = .{},
+            .arena = arena,
+        };
+    }
+
+    fn completeStream(ptr: *anyopaque, request: llm.CompletionRequest, callback: llm.StreamCallback) llm.ProviderError!llm.CompletionResponse {
+        _ = callback;
+        return complete(ptr, request);
+    }
+
+    fn name(_: *anyopaque) []const u8 {
+        return "echo-messages";
+    }
+
+    fn deinit(_: *anyopaque) void {}
+
+    fn asProvider(self: *EchoMessagesProvider) llm.LlmProvider {
+        return .{ .ptr = @ptrCast(self), .vtable = &.{
+            .complete = complete,
+            .completeStream = completeStream,
+            .name = name,
+            .deinit = deinit,
+        } };
+    }
+};
+
+fn buildWithContext(_: ?*anyopaque, swarm_ctx: *const swarm.SwarmContext, allocator: std.mem.Allocator) anyerror![]runtime_mod.Message {
+    const messages = try allocator.alloc(runtime_mod.Message, 1);
+    errdefer allocator.free(messages);
+    const content = if (swarm_ctx.previous_output) |previous|
+        try std.fmt.allocPrint(allocator, "{s} -> {s}", .{ previous, swarm_ctx.task.instruction })
+    else
+        try std.fmt.allocPrint(allocator, "{s} [{s}]", .{ swarm_ctx.task.instruction, swarm_ctx.role });
+    messages[0] = .{ .role = .user, .content = content };
+    return messages;
+}
+
+test "runtime agent chains previous output through a context-aware builder" {
+    var provider = EchoMessagesProvider{ .allocator = std.testing.allocator };
+    var runtime = runtime_mod.AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{});
+
+    var planner = RuntimeAgent.init(
+        std.testing.allocator,
+        &runtime,
+        .{ .build_with_context = buildWithContext },
+        "test-model",
+        "planner",
+    );
+    var writer = RuntimeAgent.init(
+        std.testing.allocator,
+        &runtime,
+        .{ .build_with_context = buildWithContext },
+        "test-model",
+        "writer",
+    );
+
+    var swarm_inst = swarm.Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.strategy = .sequential;
+    try swarm_inst.register(planner.asSwarmAgent());
+    try swarm_inst.register(writer.asSwarmAgent());
+
+    var result = try swarm_inst.run(.{ .id = "t_chain", .instruction = "plan the work" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), result.outputs.len);
+    try std.testing.expectEqualStrings("plan the work [planner]", result.outputs[0].content);
+    try std.testing.expectEqualStrings("plan the work [planner] -> plan the work", result.outputs[1].content);
+}
+
+test "runtime agent reports a missing message builder" {
+    var provider = MockProvider{ .allocator = std.testing.allocator };
+    var runtime = runtime_mod.AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{});
+
+    var agent = RuntimeAgent.init(std.testing.allocator, &runtime, .{}, "test-model", "planner");
+    var swarm_inst = swarm.Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.continue_on_error = false;
+    try swarm_inst.register(agent.asSwarmAgent());
+
+    try std.testing.expectError(error.MessageBuilderMissing, swarm_inst.run(.{ .id = "t_missing", .instruction = "nothing" }));
 }

@@ -23,13 +23,15 @@ pub const CommandDispatcher = command_dispatcher.CommandDispatcher;
 
 pub const ModuleStage = enum {
     scaffold,
+    evolving,
+    stable,
 };
 
-pub const MODULE_STAGE: ModuleStage = .scaffold;
+pub const MODULE_STAGE: ModuleStage = .evolving;
 
 test "app scaffold exports are stable" {
     try std.testing.expectEqualStrings("app", MODULE_NAME);
-    try std.testing.expect(MODULE_STAGE == .scaffold);
+    try std.testing.expect(MODULE_STAGE == .evolving);
     try std.testing.expectEqualStrings("cli", @tagName(RequestSource.cli));
     try std.testing.expectEqualStrings("public", Authority.public.asText());
 }

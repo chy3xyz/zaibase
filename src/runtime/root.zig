@@ -33,13 +33,15 @@ pub const TaskRunner = task_runner.TaskRunner;
 
 pub const ModuleStage = enum {
     scaffold,
+    evolving,
+    stable,
 };
 
-pub const MODULE_STAGE: ModuleStage = .scaffold;
+pub const MODULE_STAGE: ModuleStage = .evolving;
 
 test "runtime scaffold exports are stable" {
     try std.testing.expectEqualStrings("runtime", MODULE_NAME);
-    try std.testing.expect(MODULE_STAGE == .scaffold);
+    try std.testing.expect(MODULE_STAGE == .evolving);
     try std.testing.expectEqualStrings("queued", TaskState.queued.asText());
     _ = MemoryEventBus;
     _ = AppContext;

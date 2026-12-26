@@ -15,9 +15,12 @@ src/agentkit/
 ├── provider_registry.zig# Registry of known providers
 ├── llm_provider.zig     # LlmProvider vtable, Message, ToolCall, TokenUsage
 ├── providers/echo.zig   # EchoProvider: deterministic offline provider
-├── providers/http.zig   # HttpProvider: OpenAI-compatible HTTP provider
+├── providers/http.zig   # HttpProvider: OpenAI-compatible HTTP provider (SSE + retries)
+├── providers/anthropic.zig # AnthropicProvider: Anthropic Messages API (SSE + retries)
+├── rag/                 # RAG substrate: embeddings, vector store, chunker, pipeline
 ├── runtime.zig          # AgentRuntime: the execution loop
 ├── swarm.zig            # Swarm coordination substrate
+├── swarm_team.zig       # SwarmTeam: a nested swarm acting as one agent
 └── experience_recorder.zig # ExperienceRecorder: runs -> evolution store
 ```
 
@@ -29,16 +32,31 @@ pub const LlmProvider = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        complete: *const fn (ptr: *anyopaque, request: CompletionRequest) anyerror!CompletionResponse,
-        completeStream: *const fn (ptr: *anyopaque, request: CompletionRequest, callback: StreamCallback) anyerror!CompletionResponse,
+        complete: *const fn (ptr: *anyopaque, request: CompletionRequest) ProviderError!CompletionResponse,
+        completeStream: *const fn (ptr: *anyopaque, request: CompletionRequest, callback: StreamCallback) ProviderError!CompletionResponse,
         name: *const fn (ptr: *anyopaque) []const u8,
         deinit: *const fn (ptr: *anyopaque) void,
     };
 };
+
+/// Shared error set declared on the interface (RULES §4).
+pub const ProviderError = error{
+    ProviderDeinitialized,
+    TransportError,
+    HttpError,
+    InvalidResponse,
+    MissingChoice,
+    ProviderFailure,
+} || std.mem.Allocator.Error;
 ```
 
 A `CompletionResponse` owns an arena; everything it returns is only valid until
 `deinit()` is called.
+
+Every provider maps failures onto the named `ProviderError` set; there is no
+`anyerror!` on the provider boundary. `completeStream` forwards incremental
+content through `StreamCallback.on_delta` and reports completion once with
+`done = true`.
 
 ## Agent Runtime
 
@@ -67,7 +85,10 @@ defer result.deinit(allocator);
 - `setFallback` registers providers that are tried, in order, when the primary
   provider fails.
 - `IterationBudget` bounds the loop; `CallbackSurface` reports steps, tool
-  progress, thinking and stream deltas.
+  progress, thinking and stream deltas. With `RuntimeConfig.stream = true`
+  each iteration calls `provider.completeStream` and forwards deltas to
+  `on_stream_delta`; providers without native streaming still work because
+  `EchoProvider` emits its content as one delta.
 - `ToolExecutor.execute` reports failures through the named `ToolExecutionError`
   set; the runtime turns any tool failure into `error.ToolExecutionFailed`.
 
@@ -121,8 +142,13 @@ var agent = RuntimeAgent.init(allocator, &runtime, .{ .build = buildMessages }, 
 try swarm.register(agent.asSwarmAgent());
 ```
 
-The builder owns the messages it returns; the adapter releases them after the
-run.
+The task-only builder keeps prompts independent of the strategy. For
+sequential/debate chaining, supply `build_with_context` instead: it receives the
+full `SwarmContext` so product code can read `previous_output`, `round`, `role`
+and the shared blackboard while assembling messages. When both builders are
+set, `build_with_context` wins; when neither is set the agent fails with
+`MessageBuilderMissing`. The builder owns the messages it returns; the adapter
+releases them after the run.
 
 ## Swarm Coordination
 
@@ -140,6 +166,7 @@ const MyAgent = struct {
 
 var swarm = Swarm.init(allocator);
 swarm.strategy = .fan_out;
+swarm.parallel = true; // fan_out/vote on worker threads
 swarm.event_bus = bus.asEventBus();
 try swarm.register(.{ .role = "planner", .ptr = @ptrCast(&agent), .vtable = &.{ .run = MyAgent.run } });
 
@@ -152,26 +179,51 @@ defer result.deinit(allocator);
 | Strategy | Behaviour |
 |----------|-----------|
 | `sequential` | Agents run one after another; each sees the previous output. |
-| `fan_out` | Every agent works on the task independently. |
-| `debate` | Like sequential, repeated for `max_rounds` rounds. |
-| `vote` | Fan out, then the swarm picks the majority output. |
+| `fan_out` | Every agent works on the task independently (parallel when `parallel = true`). |
+| `debate` | Like sequential, repeated for up to `max_rounds` rounds; each round continues from the previous round's last output and stops early once every agent (at least two) produces the same text (`stop_on_consensus = true`). |
+| `vote` | Fan out (parallel when `parallel = true`), then the swarm picks the majority output; ties resolve to the earliest registered output. |
+
+### Parallel fan-out
+
+Set `swarm.parallel = true` to run `fan_out` and `vote` agents on worker
+threads. Outputs and failures are assembled in registration order regardless
+of completion order, so results stay deterministic. If the OS refuses a worker
+thread, that agent runs inline instead of failing the run. Parallel runs
+require thread-safe agents and a thread-safe allocator (for example
+`std.heap.smp_allocator`); `sequential` and `debate` always stay in order
+because each agent depends on the previous output.
+
+Set `swarm.max_concurrency` to bound the worker threads of a parallel run:
+`0` (default) starts one thread per runnable agent, `1` runs the runnable
+agents inline on the calling thread (no worker threads), and `2..N` uses a
+pull-based pool of at most `N` workers. Outputs and failures still keep
+registration order, and roles skipped on resume never occupy a worker slot.
+`swarm.agent.started` events are emitted from the main thread in registration
+order before dispatch; worker threads never touch the event bus. If a worker
+thread cannot be spawned, the calling thread helps run the remaining jobs
+inline (and already spawned workers are still joined), so the concurrency cap
+can be exceeded only along that spawn-failure fallback path.
 
 ### Blackboard
 
-The blackboard is a shared, owned key/value store that every agent of a run can
-read and write:
+The blackboard is a shared key/value store that every agent of a run can read
+and write. It copies both keys and values (the caller's buffers may be reused
+immediately), serializes access with a mutex so parallel agents can share it,
+and supports `remove`:
 
 ```zig
 try ctx.blackboard.put("last_role", self.role);
 const previous = ctx.blackboard.get("last_role");
+_ = ctx.blackboard.remove("last_role");
 ```
 
 ### Aggregation
 
 The consensus is produced by an `Aggregator`. Two implementations ship with the
-framework (`ConcatenateAggregator`, `MajorityVoteAggregator`); products can
-supply their own. Without an explicit aggregator, `vote` uses the majority
-vote and every other strategy concatenates the outputs.
+framework and are exported from the package roots (`ConcatenateAggregator`,
+`MajorityVoteAggregator`); products can supply their own. Without an explicit
+aggregator, `vote` uses the majority vote (deterministic tie-break: earliest
+registered output wins) and every other strategy concatenates the outputs.
 
 ### Failure handling
 
@@ -181,14 +233,119 @@ A failing agent does not abort the swarm by default:
 |---------|--------|
 | `max_attempts` | How often a failing agent is retried (default 1). |
 | `continue_on_error` | `false` makes the first failure abort the whole run. |
+| `stop_on_consensus` | Debate early stop when all agents agree (default `true`, needs >= 2 agents). |
+| `parallel` | Run `fan_out`/`vote` agents concurrently (default `false`). |
+| `cancel()` / `error.AgentCancelled` | Cooperative cancellation aborts with `error.SwarmCancelled` regardless of `continue_on_error`. |
 
-Failures are reported in `SwarmRunResult.failed` (role + error name) instead
-of being swallowed.
+Failures are reported in `SwarmRunResult.failed` (role, error name and
+`attempts`) instead of being swallowed. `AgentOutput` also records the
+`round` it was produced in and the `attempts` the agent needed.
+
+### Cancellation
+
+Every `Swarm` owns a `CancelToken` that is handed to each agent through
+`SwarmContext.cancel`; agents poll it with `ctx.isCancelled()`. `Swarm.cancel()`
+is thread-safe and may be called from another thread or from inside an agent.
+A cooperative agent stops early by returning `error.AgentCancelled`; the swarm
+then always aborts with `error.SwarmCancelled` (regardless of
+`continue_on_error`), emits `swarm.cancelled` and releases any worker outputs.
+`run` resets the token when a new run starts, so a stale cancel flag never
+blocks the next run.
+
+```zig
+const Agent = struct {
+    fn run(ptr: *anyopaque, ctx: *const SwarmContext) anyerror![]u8 {
+        _ = ptr;
+        if (ctx.isCancelled()) return error.AgentCancelled;
+        // ... do work, checking ctx.isCancelled() between steps ...
+        return ctx.allocator.dupe(u8, "done");
+    }
+};
+// From another thread, or from an agent that changes the plan:
+swarm.cancel();
+```
+
+### Snapshots and resuming
+
+`SwarmSnapshot` captures the outputs, failures and round count of a run. It
+deep-copies everything it owns, survives a `toJson` / `fromJson` round trip
+(`SwarmSnapshotError.InvalidSnapshot` for malformed documents), and can be
+restored into another process:
+
+```zig
+var snapshot = try SwarmSnapshot.fromResult(allocator, task.id, swarm.strategy, &result);
+defer snapshot.deinit(allocator);
+const json = try snapshot.toJson(allocator); // persist in the product layer
+
+// later, possibly after a restart:
+var loaded = try SwarmSnapshot.fromJson(allocator, json);
+defer loaded.deinit(allocator);
+var resumed = try swarm.runResuming(task, &loaded);
+defer resumed.deinit(allocator);
+```
+
+`runResuming` validates that the snapshot belongs to the same task id
+(`error.SnapshotTaskMismatch`) and strategy
+(`error.SnapshotStrategyMismatch`), then applies strategy-specific rules:
+
+| Strategy | Resume behaviour |
+|----------|------------------|
+| `sequential` | The completed prefix is reused (its last recorded content becomes `previous_output`); at the first missing or failed role the chain breaks and that role plus every later role run again. |
+| `fan_out` / `vote` | Same skip rule; parallel runs do not spawn workers for completed roles. Outputs stay in registration order. |
+| `debate` | The recorded transcript and failure ledger are carried over and the debate continues from `snapshot.rounds` up to `max_rounds` (raise `max_rounds` to extend a finished debate). |
+
+The blackboard is per-run scratch and is not part of a snapshot; resumed agents
+start with an empty blackboard. Skipped roles emit `swarm.agent.skipped`, and
+the `swarm.started` payload carries `"resumed":"true"`. Recorded outputs whose
+role is not registered in the resumed swarm are ignored by `sequential`,
+`fan_out` and `vote`; the resumed run is defined by the currently registered
+agents. Outputs carried over from a resumed `debate` borrow their `role` strings
+from the snapshot, so keep the snapshot alive until the resumed result is
+released (free the result before the snapshot).
+
+### Team composition (hierarchical swarms)
+
+`SwarmTeam` (`src/agentkit/swarm_team.zig`) adapts a child `*Swarm` to the
+`SwarmAgent` interface so a parent swarm can treat a whole sub-swarm as one
+participant (supervisor / team-of-teams composition):
+
+```zig
+var review_swarm = Swarm.init(allocator);
+review_swarm.strategy = .vote;
+try review_swarm.register(reviewer_a);
+try review_swarm.register(reviewer_b);
+
+var team = SwarmTeam{
+    .swarm = &review_swarm,
+    .role = "reviewers",
+    .label = "Review Team",
+    .include_previous = true, // forward parent previous_output as JSON context
+};
+try parent.register(team.agent());
+```
+
+- The child swarm is borrowed and must outlive the team. Child results are
+  released with the child's allocator; the text returned to the parent is
+  copied with the parent context's allocator.
+- The team returns the child's `consensus`. With `include_previous = true` and a
+  parent `previous_output`, the nested task's `context_json` becomes
+  `{"previous_output": <json string>}` (escaped through `std.json`); without a
+  previous output the parent task is forwarded unchanged.
+- Child failures flow through the parent's normal failure handling
+  (`max_attempts`, `continue_on_error`, `failed` ledger). A cancelled child maps
+  to `error.AgentCancelled`, so the parent aborts with `error.SwarmCancelled`.
+- Parent cancellation is checked before and after the child run; a running
+  child is not preempted — call `team.swarm.cancel()` to cancel the child's own
+  cooperative token.
 
 ### Observability
 
-A swarm publishes `swarm.started`, `swarm.agent.started`,
-`swarm.agent.completed` and `swarm.completed` on the runtime event bus.
+A swarm publishes `swarm.started` (with a `resumed` flag),
+`swarm.agent.started`, `swarm.agent.skipped`, `swarm.agent.failed` (with an
+`error` field), `swarm.agent.completed`, `swarm.cancelled` and
+`swarm.completed` on the runtime event bus; payloads are JSON objects with
+string fields. Publication is observer-style: a failing event bus never aborts
+a run — it sets `swarm.degraded` and increments `swarm.dropped_events`.
 
 ## Built-in Providers
 
@@ -213,8 +370,73 @@ var runtime = AgentRuntime.init(allocator, provider.provider(), .{});
 ### HttpProvider
 
 An OpenAI-compatible provider that posts chat completions over HTTP. It takes
-an `HttpProviderConfig` (base URL, API key, model) and maps the request and
-response onto the `LlmProvider` interface.
+an `HttpProviderConfig` (base URL, headers, name, retry policy) and maps the
+request and response onto the `LlmProvider` interface.
+
+- **Real streaming**: `completeStream` sends `"stream": true` and parses
+  server-sent events (`choices[0].delta.content` / `delta.tool_calls`, ended by
+  `data: [DONE]`) incrementally: chunks are consumed through
+  `HttpClient.sendStream` and complete lines are parsed as they arrive, so
+  content deltas reach the callback before the next chunk is sent. Partial
+  lines split across chunks are reassembled. Tool call deltas are accumulated
+  into complete `ToolCall`s on the returned response. Servers that ignore
+  `stream` and answer with regular JSON are buffered and parsed transparently
+  as a single-chunk stream.
+- **Retries with exponential backoff**: HTTP 429, 5xx and transport failures
+  are retried according to `HttpProviderConfig.retry`:
+  `retries` (default 2), `base_delay_ms` (default 200, doubles per attempt),
+  `max_delay_ms` (default 5000) and an optional `clock` used to sleep. When
+  `clock` is null the provider retries immediately (deterministic tests).
+  Non-transient 4xx responses fail without retrying.
+- **JSON escaping** is delegated to `std.json` (`std.json.fmt`); request
+  bodies are never assembled with hand-rolled escaping.
+
+> Transport note: `completeStream` uses `effects.HttpClient.sendStream`,
+> which delivers 2xx body bytes to a `StreamSink` as they arrive.
+> `NativeHttpClient` implements `send_stream` by forwarding bytes from the
+> HTTP response reader without buffering the full body, so deltas reach the
+> callback before the response finishes; non-2xx responses never reach the sink.
+> Injected clients that only implement `send` keep working: `sendStream`
+> falls back to buffering the body and pushing it as one chunk. Streaming
+> retries happen only before any chunk is delivered, so a delta already handed
+> to the callback is never replayed.
+
+```zig
+var provider = HttpProvider.init(allocator, http_client, .{
+    .base_url = "https://api.example.com/v1",
+    .headers = &.{.{ .name = "Authorization", .value = "Bearer <key>" }},
+    .retry = .{ .retries = 2, .base_delay_ms = 200, .clock = native_clock.clock() },
+});
+var response = try provider.completeStream(request, callback);
+defer response.deinit();
+```
+
+### AnthropicProvider
+
+`AnthropicProvider` speaks the Anthropic Messages API
+(`POST {base_url}/v1/messages`) over an injected `HttpClient`. It adds the
+`content-type` and `anthropic-version` headers automatically; API keys stay in
+`AnthropicConfig.headers` (`x-api-key`).
+
+- Request translation: `system` messages collapse into the top-level `system`
+  string, assistant tool calls become `tool_use` content blocks, tool results
+  become `user` messages carrying a `tool_result` block.
+- Response parsing: `text` blocks concatenate into `content`; `tool_use`
+  blocks become `ToolCall`s with their `input` serialized to a JSON string;
+  `usage.input_tokens` / `output_tokens` map onto `TokenUsage`.
+- Streaming: `completeStream` handles `message_start`,
+  `content_block_start`, `content_block_delta` (`text_delta` forwarded to the
+  callback, `input_json_delta` accumulated into tool arguments),
+  `message_delta` and `message_stop`.
+- Retries: same policy knobs as `HttpProvider` (`retries`,
+  `retry_base_delay_ms`, `retry_max_delay_ms`, optional `clock`).
+- Streaming transport: same `HttpClient.sendStream` path and buffered-client
+  fallback as `HttpProvider`. An Anthropic `error` event aborts the stream
+  and surfaces `error.ProviderFailure`.
+
+Testing note: `examples/agent_runtime_demo.zig` still uses `EchoProvider` so it
+runs offline; both HTTP providers are covered by unit tests against a stub
+`HttpClient`.
 
 ## Experience Recorder
 
@@ -239,3 +461,40 @@ recorder.recordToolInvocation("run_1", invocation);
   success, budget exhausted -> partial, provider/tool failure -> failure.
 - The runtime itself stays free of evolution dependencies; products choose
   what to record.
+
+## RAG (Retrieval-Augmented Generation)
+
+The `agentkit.rag` submodule provides the retrieval plumbing without owning a
+model or a database: an `EmbeddingProvider` vtable, a `VectorStore` vtable with
+a dependency-free `InMemoryVectorStore`, a text chunker and a `RagPipeline`
+that composes them. Swapping either half for a production model provider or
+database is a matter of supplying another implementation of the same vtable.
+
+| Component | Types | Notes |
+|-----------|-------|-------|
+| Embeddings | `EmbeddingProvider`, `Embedding`, `EmbeddingError` | `embed(allocator, texts) ![]Embedding`, vectors are `[]f32`, release with `freeEmbeddings` |
+| Hashing embedder | `HashingEmbeddingProvider` | offline, deterministic; lowercase ASCII alphanumeric token hashing into `dimensions` signed buckets, L2-normalised |
+| HTTP embedder | `HttpEmbeddingProvider`, `HttpEmbeddingConfig` | OpenAI-compatible `POST {base_url}/embeddings` over `HttpClient`; transient-failure retries; parses out-of-order `data[].embedding` by `index` |
+| Vector store | `VectorStore`, `VectorRecord`, `VectorHit` | `upsert` replaces by id; `search(allocator, query, top_k)` returns best-first cosine hits; `count`; release hits with `freeHits` |
+| In-memory store | `InMemoryVectorStore` | cosine similarity, dimension enforcement (`DimensionMismatch`), top-k clamping; `toJson` / `fromJson` JSON snapshots (restore validates before replacing, `VectorStoreSnapshotError.InvalidSnapshot`) |
+| Chunking | `chunkText`, `ChunkOptions`, `freeChunks` | `max_chars` + `overlap`; prefers the last whitespace inside the window; rejects `max_chars == 0` or `overlap >= max_chars` (`InvalidOptions`) |
+| Pipeline | `RagPipeline`, `RagError` | `indexDocument(doc_id, text)` chunks -> embeds -> upserts ids `{doc_id}#{index}` (re-indexing replaces chunks); `query(text, top_k)` embeds the query and searches |
+
+```zig
+var embedder = try HashingEmbeddingProvider.init(allocator, 64);
+defer embedder.deinit();
+var raw_store = InMemoryVectorStore.init(allocator);
+defer raw_store.deinit();
+var pipeline = RagPipeline.init(allocator, embedder.provider(), raw_store.store(), .{});
+
+_ = try pipeline.indexDocument("zig", "Zig is a systems programming language...");
+const hits = try pipeline.query("zig memory safety", 2);
+defer RagPipeline.freeHits(allocator, hits);
+```
+
+The pipeline borrows both collaborators; the caller owns their lifetimes.
+`InMemoryVectorStore.toJson` / `fromJson` persist and reload the index as a
+JSON snapshot (for example on disk from the product layer); the `VectorStore`
+vtable stays the extension point for external databases. Serving an HTTP
+retrieval API or feeding hits into prompt assembly are product-layer concerns.
+`examples/rag_demo.zig` runs the offline hashing path end to end.

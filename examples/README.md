@@ -22,6 +22,8 @@
 - `swarm_demo.zig`
 - `improvement_demo.zig`
 - `agent_runtime_demo.zig`
+- `rag_demo.zig`
+- `workflow_persistence_demo.zig`
 
 ## 日志示例分层
 
@@ -94,3 +96,35 @@ zig build
 - 使用 `ToolingRuntime` 作为 shared substrate
 - 通过 `ExampleServices` 把项目自己的依赖束挂到 `CommandContext.user_data`
 - 让 command handler 只依赖 `CommandContext + ServicesFacade`
+
+## rag
+
+`rag_demo.zig` 演示 RAG substrate 的最小闭环：
+
+- `HashingEmbeddingProvider` 离线向量化（确定性、无网络）
+- `InMemoryVectorStore` 余弦相似度检索
+- `RagPipeline` 完成 chunk → embed → upsert → query
+- 输出 top 命中的 chunk id、分数与文本
+
+运行方式：
+
+```bash
+zig build
+./zig-out/bin/rag
+```
+
+## workflow-persistence
+
+`workflow_persistence_demo.zig` 演示 workflow 断点续跑：
+
+- 使用 `FileCheckpointStore` 落盘 checkpoint
+- 第一次运行在第 1 步失败（步骤 0 已成功，checkpoint 记录 next_step_index=1）
+- 第二次运行从 checkpoint 续跑，不重复已成功步骤，最终 succeeded 并清除 checkpoint
+- 输出 checkpoint 内容、最终状态与 handler 调用次数
+
+运行方式：
+
+```bash
+zig build
+./zig-out/bin/workflow-persistence
+```

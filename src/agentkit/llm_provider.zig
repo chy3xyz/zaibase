@@ -56,23 +56,43 @@ pub const StreamCallback = struct {
     on_delta: *const fn (ctx: *anyopaque, content: []const u8, done: bool) void,
 };
 
+/// Error set shared by every LLM provider implementation.
+///
+/// Providers map transport, protocol and HTTP failures onto these tags so
+/// callers can handle them without catching every possible error. The set is
+/// declared on the interface, never on a VTable function type (RULES §4).
+pub const ProviderError = error{
+    /// The provider was used after deinitialisation.
+    ProviderDeinitialized,
+    /// The transport (HTTP client, socket, ...) failed.
+    TransportError,
+    /// The server returned a non-2xx HTTP status.
+    HttpError,
+    /// The response payload could not be parsed as the provider protocol.
+    InvalidResponse,
+    /// The response lacked the expected choice / message field.
+    MissingChoice,
+    /// Generic provider failure not covered by a more specific tag.
+    ProviderFailure,
+} || std.mem.Allocator.Error;
+
 /// LLM Provider vtable — implement this for each provider (Anthropic, OpenAI, etc.)
 pub const LlmProvider = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
-        complete: *const fn (ptr: *anyopaque, request: CompletionRequest) anyerror!CompletionResponse,
-        completeStream: *const fn (ptr: *anyopaque, request: CompletionRequest, callback: StreamCallback) anyerror!CompletionResponse,
+        complete: *const fn (ptr: *anyopaque, request: CompletionRequest) ProviderError!CompletionResponse,
+        completeStream: *const fn (ptr: *anyopaque, request: CompletionRequest, callback: StreamCallback) ProviderError!CompletionResponse,
         name: *const fn (ptr: *anyopaque) []const u8,
         deinit: *const fn (ptr: *anyopaque) void,
     };
 
-    pub fn complete(self: LlmProvider, request: CompletionRequest) !CompletionResponse {
+    pub fn complete(self: LlmProvider, request: CompletionRequest) ProviderError!CompletionResponse {
         return self.vtable.complete(self.ptr, request);
     }
 
-    pub fn completeStream(self: LlmProvider, request: CompletionRequest, callback: StreamCallback) !CompletionResponse {
+    pub fn completeStream(self: LlmProvider, request: CompletionRequest, callback: StreamCallback) ProviderError!CompletionResponse {
         return self.vtable.completeStream(self.ptr, request, callback);
     }
 

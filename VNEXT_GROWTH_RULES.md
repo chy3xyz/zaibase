@@ -17,6 +17,8 @@
 - `workflow/`
 - `agentkit/`
 - `servicekit/`
+- `memory/`
+- `evolution/`
 
 除上述目录外，不应新增新的 `src/<name>/` 顶层目录。
 
