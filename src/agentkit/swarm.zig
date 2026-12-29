@@ -125,6 +125,39 @@ pub const CancelToken = struct {
     }
 };
 
+/// Shared, thread-safe token budget for one swarm run.
+///
+/// Agents report the provider tokens they consumed through
+/// `SwarmContext.chargeTokens` (or `charge` on this pointer). The swarm stops
+/// scheduling more agents/rounds once `exhausted()` is true; an agent that is
+/// already running is never interrupted.
+pub const TokenBudget = struct {
+    limit: u64,
+    used: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub fn init(limit: u64) TokenBudget {
+        return .{ .limit = limit };
+    }
+
+    /// Add consumed tokens; returns the new total.
+    pub fn charge(self: *TokenBudget, tokens: u64) u64 {
+        return self.used.fetchAdd(tokens, .acq_rel) + tokens;
+    }
+
+    pub fn usedTokens(self: *const TokenBudget) u64 {
+        return self.used.load(.acquire);
+    }
+
+    pub fn remaining(self: *const TokenBudget) u64 {
+        const used = self.usedTokens();
+        return if (used >= self.limit) 0 else self.limit - used;
+    }
+
+    pub fn exhausted(self: *const TokenBudget) bool {
+        return self.usedTokens() >= self.limit;
+    }
+};
+
 /// Everything an agent needs to answer one task.
 pub const SwarmContext = struct {
     allocator: std.mem.Allocator,
@@ -141,11 +174,28 @@ pub const SwarmContext = struct {
     /// Cancellation token of the current run (null when the context was built
     /// outside `Swarm`; treated as "not cancelled").
     cancel: ?*const CancelToken = null,
+    /// Shared token budget of the current run. Always present for contexts
+    /// created by `Swarm.run` (unlimited runs use a very large limit so usage
+    /// is still accounted in `SwarmRunResult.tokens_used`); null for contexts
+    /// built outside `Swarm`.
+    budget: ?*TokenBudget = null,
 
     /// True when the owner of the run called `Swarm.cancel()`.
     pub fn isCancelled(self: *const SwarmContext) bool {
         const token = self.cancel orelse return false;
         return token.isCancelled();
+    }
+
+    /// Report provider token usage to the shared budget (no-op without one).
+    pub fn chargeTokens(self: *const SwarmContext, tokens: u64) void {
+        const budget = self.budget orelse return;
+        _ = budget.charge(tokens);
+    }
+
+    /// True when the shared token budget is exhausted.
+    pub fn budgetExhausted(self: *const SwarmContext) bool {
+        const budget = self.budget orelse return false;
+        return budget.exhausted();
     }
 };
 
@@ -293,6 +343,7 @@ const ParallelOutcome = struct {
     content: ?[]u8 = null,
     err: ?anyerror = null,
     attempts: u32 = 0,
+    budget_exhausted: bool = false,
 };
 
 /// One unit of work for `runFanOutParallel`. Lives in a heap array so the
@@ -300,6 +351,7 @@ const ParallelOutcome = struct {
 const ParallelJob = struct {
     agent: SwarmAgent,
     ctx: SwarmContext,
+    budget: *TokenBudget,
     max_attempts: u32,
     /// True when the role was already completed in a resumed snapshot.
     skip: bool = false,
@@ -312,6 +364,11 @@ const ParallelJob = struct {
             if (job.ctx.isCancelled()) {
                 job.outcome.attempts = attempt;
                 job.outcome.err = error.SwarmCancelled;
+                return;
+            }
+            if (job.budget.exhausted()) {
+                job.outcome.attempts = attempt;
+                job.outcome.budget_exhausted = true;
                 return;
             }
             job.outcome.attempts = attempt + 1;
@@ -336,6 +393,12 @@ pub const SwarmRunResult = struct {
     rounds: usize = 0,
     /// Agents that failed, when the swarm continued after a failure.
     failed: []AgentFailure = &.{},
+    /// True when the run stopped scheduling further agents/rounds because the
+    /// shared token budget was exhausted.
+    budget_exhausted: bool = false,
+    /// Tokens reported by agents to the shared budget during the run (0 when
+    /// agents did not report usage).
+    tokens_used: u64 = 0,
 
     pub fn deinit(self: *SwarmRunResult, allocator: std.mem.Allocator) void {
         for (self.outputs) |*output| output.deinit(allocator);
@@ -668,6 +731,15 @@ pub const Swarm = struct {
     /// the runnable agents inline on the calling thread; `2..N` uses a fixed
     /// pull-based worker pool of that size.
     max_concurrency: usize = 0,
+    /// Total token ceiling shared by every agent of a run (0 = unlimited).
+    /// Agents report usage through `SwarmContext.chargeTokens`; the swarm
+    /// stops dispatching further agents/rounds once the ceiling is reached
+    /// (`SwarmRunResult.budget_exhausted`).
+    token_budget: u64 = 0,
+    /// Maximum bytes of `previous_output` handed to the next agent/round
+    /// through `SwarmContext.previous_output` (0 = unlimited). Only the
+    /// context view is capped: recorded outputs keep their full text.
+    max_shared_output_bytes: usize = 0,
     event_bus: ?runtime.EventBus = null,
     logger: ?*core.logging.Logger = null,
     /// Set when event publication failed; observability failures never abort
@@ -718,7 +790,14 @@ pub const Swarm = struct {
 
     /// Run the swarm on a task and return the collected outputs.
     pub fn run(self: *Self, task: SwarmTask) !SwarmRunResult {
-        return self.runInternal(task, null);
+        return self.runInternal(task, null, null);
+    }
+
+    /// Run the swarm sharing an existing token budget (used by `SwarmTeam` so
+    /// nested teams charge the parent run's budget). The caller owns `budget`;
+    /// `self.token_budget` is ignored while a shared budget is supplied.
+    pub fn runWithBudget(self: *Self, task: SwarmTask, budget: *TokenBudget) !SwarmRunResult {
+        return self.runInternal(task, null, budget);
     }
 
     /// Resume a previous run from a snapshot.
@@ -734,10 +813,10 @@ pub const Swarm = struct {
     pub fn runResuming(self: *Self, task: SwarmTask, snapshot: *const SwarmSnapshot) !SwarmRunResult {
         if (!std.mem.eql(u8, snapshot.task_id, task.id)) return error.SnapshotTaskMismatch;
         if (snapshot.strategy != self.strategy) return error.SnapshotStrategyMismatch;
-        return self.runInternal(task, snapshot);
+        return self.runInternal(task, snapshot, null);
     }
 
-    fn runInternal(self: *Self, task: SwarmTask, prior_run: ?*const SwarmSnapshot) !SwarmRunResult {
+    fn runInternal(self: *Self, task: SwarmTask, prior_run: ?*const SwarmSnapshot, shared_budget: ?*TokenBudget) !SwarmRunResult {
         if (self.agents.items.len == 0) return error.NoAgentsRegistered;
         self.cancel_token.reset();
 
@@ -755,6 +834,11 @@ pub const Swarm = struct {
         var result = SwarmRunResult{};
         errdefer result.deinit(self.allocator);
 
+        // Unlimited runs still account reported usage with a very large limit.
+        var local_budget = TokenBudget.init(if (self.token_budget > 0) self.token_budget else std.math.maxInt(u64));
+        const budget: *TokenBudget = shared_budget orelse &local_budget;
+        const start_tokens = budget.usedTokens();
+
         var failures: std.ArrayListUnmanaged(AgentFailure) = .empty;
         errdefer {
             for (failures.items) |*failure| failure.deinit(self.allocator);
@@ -762,10 +846,10 @@ pub const Swarm = struct {
         }
 
         const dispatch = switch (self.strategy) {
-            .sequential => self.runSequential(task, &blackboard, &failures, &result, prior_run),
-            .fan_out => self.runFanOut(task, &blackboard, &failures, &result, prior_run),
-            .debate => self.runDebate(task, &blackboard, &failures, &result, prior_run),
-            .vote => self.runVote(task, &blackboard, &failures, &result, prior_run),
+            .sequential => self.runSequential(task, &blackboard, &failures, &result, prior_run, budget),
+            .fan_out => self.runFanOut(task, &blackboard, &failures, &result, prior_run, budget),
+            .debate => self.runDebate(task, &blackboard, &failures, &result, prior_run, budget),
+            .vote => self.runVote(task, &blackboard, &failures, &result, prior_run, budget),
         };
         dispatch catch |err| {
             if (err == error.SwarmCancelled) {
@@ -776,6 +860,20 @@ pub const Swarm = struct {
             }
             return err;
         };
+
+        result.tokens_used = budget.usedTokens() - start_tokens;
+        if (budget.exhausted() and (self.token_budget > 0 or shared_budget != null)) result.budget_exhausted = true;
+        if (result.budget_exhausted) {
+            var used_buffer: [32]u8 = undefined;
+            const used_text = std.fmt.bufPrint(&used_buffer, "{d}", .{result.tokens_used}) catch "0";
+            var limit_buffer: [32]u8 = undefined;
+            const limit_text = std.fmt.bufPrint(&limit_buffer, "{d}", .{budget.limit}) catch "0";
+            self.emit("swarm.budget_exhausted", .{
+                .{ .key = "task", .value = task.id },
+                .{ .key = "used", .value = used_text },
+                .{ .key = "limit", .value = limit_text },
+            });
+        }
 
         result.failed = try failures.toOwnedSlice(self.allocator);
         result.consensus = try self.aggregate(result.outputs);
@@ -799,6 +897,7 @@ pub const Swarm = struct {
         failures: *std.ArrayListUnmanaged(AgentFailure),
         result: *SwarmRunResult,
         prior_run: ?*const SwarmSnapshot,
+        budget: *TokenBudget,
     ) !void {
         var outputs: std.ArrayListUnmanaged(AgentOutput) = .empty;
         errdefer {
@@ -833,7 +932,11 @@ pub const Swarm = struct {
                 }
                 resume_chain = false;
             }
-            const outcome = try self.runAgent(agent, task, blackboard, previous, 0, failures) orelse continue;
+            if (budget.exhausted()) {
+                result.budget_exhausted = true;
+                break;
+            }
+            const outcome = try self.runAgent(agent, task, blackboard, previous, 0, failures, budget) orelse continue;
             errdefer self.allocator.free(outcome.content);
             try outputs.append(self.allocator, .{
                 .role = agent.role,
@@ -855,8 +958,9 @@ pub const Swarm = struct {
         failures: *std.ArrayListUnmanaged(AgentFailure),
         result: *SwarmRunResult,
         prior_run: ?*const SwarmSnapshot,
+        budget: *TokenBudget,
     ) !void {
-        if (self.parallel) return self.runFanOutParallel(task, blackboard, failures, result, prior_run);
+        if (self.parallel) return self.runFanOutParallel(task, blackboard, failures, result, prior_run, budget);
 
         var outputs: std.ArrayListUnmanaged(AgentOutput) = .empty;
         errdefer {
@@ -883,7 +987,11 @@ pub const Swarm = struct {
                     continue;
                 }
             }
-            const outcome = try self.runAgent(agent, task, blackboard, null, 0, failures) orelse continue;
+            if (budget.exhausted()) {
+                result.budget_exhausted = true;
+                break;
+            }
+            const outcome = try self.runAgent(agent, task, blackboard, null, 0, failures, budget) orelse continue;
             errdefer self.allocator.free(outcome.content);
             try outputs.append(self.allocator, .{
                 .role = agent.role,
@@ -912,6 +1020,7 @@ pub const Swarm = struct {
         failures: *std.ArrayListUnmanaged(AgentFailure),
         result: *SwarmRunResult,
         prior_run: ?*const SwarmSnapshot,
+        budget: *TokenBudget,
     ) !void {
         const agents = self.agents.items;
         const max_attempts = if (self.max_attempts == 0) 1 else self.max_attempts;
@@ -936,7 +1045,9 @@ pub const Swarm = struct {
                     .round = 0,
                     .role = agent.role,
                     .cancel = &self.cancel_token,
+                    .budget = budget,
                 },
+                .budget = budget,
                 .max_attempts = max_attempts,
                 .skip = resumed != null,
             };
@@ -1028,6 +1139,14 @@ pub const Swarm = struct {
                 }
                 continue;
             }
+            if (job.outcome.budget_exhausted) {
+                result.budget_exhausted = true;
+                self.emit("swarm.agent.skipped", .{
+                    .{ .key = "role", .value = agent.role },
+                    .{ .key = "task", .value = task.id },
+                });
+                continue;
+            }
             if (job.outcome.content) |content| {
                 self.emit("swarm.agent.completed", .{
                     .{ .key = "role", .value = agent.role },
@@ -1073,6 +1192,7 @@ pub const Swarm = struct {
         failures: *std.ArrayListUnmanaged(AgentFailure),
         result: *SwarmRunResult,
         prior_run: ?*const SwarmSnapshot,
+        budget: *TokenBudget,
     ) !void {
         var outputs: std.ArrayListUnmanaged(AgentOutput) = .empty;
         errdefer {
@@ -1111,10 +1231,20 @@ pub const Swarm = struct {
         var executed_rounds: usize = round;
         while (round < self.max_rounds) : (round += 1) {
             if (self.cancel_token.isCancelled()) return error.SwarmCancelled;
+            if (budget.exhausted()) {
+                result.budget_exhausted = true;
+                break;
+            }
             const round_start = outputs.items.len;
+            var stop_for_budget = false;
             for (self.agents.items) |agent| {
                 if (self.cancel_token.isCancelled()) return error.SwarmCancelled;
-                const outcome = try self.runAgent(agent, task, blackboard, previous, round, failures) orelse continue;
+                if (budget.exhausted()) {
+                    result.budget_exhausted = true;
+                    stop_for_budget = true;
+                    break;
+                }
+                const outcome = try self.runAgent(agent, task, blackboard, previous, round, failures, budget) orelse continue;
                 errdefer self.allocator.free(outcome.content);
                 try outputs.append(self.allocator, .{
                     .role = agent.role,
@@ -1123,6 +1253,12 @@ pub const Swarm = struct {
                     .attempts = outcome.attempts,
                 });
                 previous = outcome.content;
+            }
+            if (stop_for_budget) {
+                // A partially executed round still counts as recorded so snapshots
+                // keep `round < rounds` consistent.
+                if (outputs.items.len > round_start) executed_rounds += 1;
+                break;
             }
             executed_rounds += 1;
 
@@ -1154,8 +1290,9 @@ pub const Swarm = struct {
         failures: *std.ArrayListUnmanaged(AgentFailure),
         result: *SwarmRunResult,
         prior_run: ?*const SwarmSnapshot,
+        budget: *TokenBudget,
     ) !void {
-        try self.runFanOut(task, blackboard, failures, result, prior_run);
+        try self.runFanOut(task, blackboard, failures, result, prior_run, budget);
         result.rounds = 1;
     }
 
@@ -1173,15 +1310,25 @@ pub const Swarm = struct {
         previous_output: ?[]const u8,
         round: usize,
         failures: *std.ArrayListUnmanaged(AgentFailure),
+        budget: *TokenBudget,
     ) !?AgentRunOutcome {
+        var bounded_previous: ?[]u8 = null;
+        defer if (bounded_previous) |buffer| self.allocator.free(buffer);
+        const shared_previous: ?[]const u8 = if (previous_output) |previous| blk: {
+            if (self.max_shared_output_bytes == 0 or previous.len <= self.max_shared_output_bytes) break :blk previous;
+            bounded_previous = try boundedPreviousOutput(self.allocator, previous, self.max_shared_output_bytes);
+            break :blk bounded_previous.?;
+        } else null;
+
         const ctx = SwarmContext{
             .allocator = self.allocator,
             .task = task,
             .blackboard = blackboard,
-            .previous_output = previous_output,
+            .previous_output = shared_previous,
             .round = round,
             .role = agent.role,
             .cancel = &self.cancel_token,
+            .budget = budget,
         };
 
         const max_attempts = if (self.max_attempts == 0) 1 else self.max_attempts;
@@ -1283,6 +1430,13 @@ pub const Swarm = struct {
         _ = try bus.publish(topic, buffer.items);
     }
 };
+
+/// Keep the tail of `previous` (UTF-8 safe) with a leading omission marker.
+fn boundedPreviousOutput(allocator: std.mem.Allocator, previous: []const u8, max_bytes: usize) std.mem.Allocator.Error![]u8 {
+    var start = previous.len - max_bytes;
+    while (start < previous.len and (previous[start] & 0xC0) == 0x80) start += 1;
+    return std.fmt.allocPrint(allocator, "[...{d} bytes omitted...]\n{s}", .{ start, previous[start..] });
+}
 
 /// Find the first recorded output for `role` in `round`.
 fn findSnapshotOutput(snapshot: *const SwarmSnapshot, role: []const u8, round: usize) ?*const AgentOutput {
@@ -2436,4 +2590,154 @@ test "swarm bounded pool observes cancellation and releases worker outputs" {
     try swarm_inst.register(waiter_b.agent());
 
     try std.testing.expectError(error.SwarmCancelled, swarm_inst.run(.{ .id = "cancel_pool", .instruction = "pool" }));
+}
+
+const BudgetAgent = struct {
+    role: []const u8,
+    reply: []const u8,
+    spend: u64 = 0,
+    calls: usize = 0,
+    seen_budget: ?*TokenBudget = null,
+    observed_previous_buf: [128]u8 = undefined,
+    observed_previous_len: usize = 0,
+
+    fn run(ptr: *anyopaque, ctx: *const SwarmContext) anyerror![]u8 {
+        const self: *BudgetAgent = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        self.seen_budget = ctx.budget;
+        ctx.chargeTokens(self.spend);
+        if (ctx.previous_output) |previous| {
+            const len = @min(previous.len, self.observed_previous_buf.len);
+            @memcpy(self.observed_previous_buf[0..len], previous[0..len]);
+            self.observed_previous_len = len;
+        }
+        return ctx.allocator.dupe(u8, self.reply);
+    }
+
+    fn agent(self: *BudgetAgent) SwarmAgent {
+        return .{ .role = self.role, .ptr = @ptrCast(self), .vtable = &.{ .run = run } };
+    }
+};
+
+test "swarm token budget stops scheduling further agents" {
+    var swarm_inst = Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.strategy = .sequential;
+    swarm_inst.token_budget = 10;
+
+    var a = BudgetAgent{ .role = "a", .reply = "a", .spend = 6 };
+    var b = BudgetAgent{ .role = "b", .reply = "b", .spend = 6 };
+    var c = BudgetAgent{ .role = "c", .reply = "c", .spend = 0 };
+    try swarm_inst.register(a.agent());
+    try swarm_inst.register(b.agent());
+    try swarm_inst.register(c.agent());
+
+    var result = try swarm_inst.run(.{ .id = "budget_seq", .instruction = "work" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(result.budget_exhausted);
+    try std.testing.expectEqual(@as(u64, 12), result.tokens_used);
+    try std.testing.expectEqual(@as(usize, 2), result.outputs.len);
+    try std.testing.expectEqual(@as(usize, 0), c.calls);
+    try std.testing.expect(a.seen_budget != null);
+    try std.testing.expect(a.seen_budget == b.seen_budget);
+}
+
+test "swarm accounts reported tokens even without a budget ceiling" {
+    var swarm_inst = Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.strategy = .sequential;
+
+    var a = BudgetAgent{ .role = "a", .reply = "a", .spend = 4 };
+    var b = BudgetAgent{ .role = "b", .reply = "b", .spend = 5 };
+    try swarm_inst.register(a.agent());
+    try swarm_inst.register(b.agent());
+
+    var result = try swarm_inst.run(.{ .id = "budget_unlimited", .instruction = "work" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(!result.budget_exhausted);
+    try std.testing.expectEqual(@as(u64, 9), result.tokens_used);
+    try std.testing.expectEqual(@as(usize, 2), result.outputs.len);
+}
+
+test "swarm token budget skips parallel jobs once exhausted" {
+    var swarm_inst = Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.strategy = .fan_out;
+    swarm_inst.parallel = true;
+    swarm_inst.max_concurrency = 1;
+    swarm_inst.token_budget = 5;
+
+    var a = BudgetAgent{ .role = "a", .reply = "a", .spend = 10 };
+    var b = BudgetAgent{ .role = "b", .reply = "b", .spend = 0 };
+    var c = BudgetAgent{ .role = "c", .reply = "c", .spend = 0 };
+    try swarm_inst.register(a.agent());
+    try swarm_inst.register(b.agent());
+    try swarm_inst.register(c.agent());
+
+    var result = try swarm_inst.run(.{ .id = "budget_par", .instruction = "work" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(result.budget_exhausted);
+    try std.testing.expectEqual(@as(u64, 10), result.tokens_used);
+    try std.testing.expectEqual(@as(usize, 1), result.outputs.len);
+    try std.testing.expectEqualStrings("a", result.outputs[0].role);
+    try std.testing.expectEqual(@as(usize, 1), a.calls);
+    try std.testing.expectEqual(@as(usize, 0), b.calls);
+    try std.testing.expectEqual(@as(usize, 0), c.calls);
+}
+
+test "swarm token budget stops a debate mid-round and keeps snapshots valid" {
+    var swarm_inst = Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.strategy = .debate;
+    swarm_inst.max_rounds = 3;
+    swarm_inst.stop_on_consensus = false;
+    swarm_inst.token_budget = 10;
+
+    var a = BudgetAgent{ .role = "a", .reply = "a", .spend = 6 };
+    var b = BudgetAgent{ .role = "b", .reply = "b", .spend = 0 };
+    try swarm_inst.register(a.agent());
+    try swarm_inst.register(b.agent());
+
+    var result = try swarm_inst.run(.{ .id = "debate_budget", .instruction = "debate" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(result.budget_exhausted);
+    try std.testing.expectEqual(@as(u64, 12), result.tokens_used);
+    try std.testing.expectEqual(@as(usize, 2), result.rounds);
+    try std.testing.expectEqual(@as(usize, 3), result.outputs.len);
+    try std.testing.expectEqual(@as(usize, 1), b.calls);
+
+    var snapshot = try SwarmSnapshot.fromResult(std.testing.allocator, "debate_budget", .debate, &result);
+    defer snapshot.deinit(std.testing.allocator);
+    const json = try snapshot.toJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    var loaded = try SwarmSnapshot.fromJson(std.testing.allocator, json);
+    defer loaded.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), loaded.rounds);
+}
+
+test "swarm caps previous_output handed to the next agent without truncating recorded output" {
+    const long_reply = "PREFIX-0123456789abcdefghijklmnopqrstuvwxyz-SUFFIX";
+    var swarm_inst = Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.strategy = .sequential;
+    swarm_inst.max_shared_output_bytes = 12;
+
+    var producer = BudgetAgent{ .role = "producer", .reply = long_reply, .spend = 0 };
+    var consumer = BudgetAgent{ .role = "consumer", .reply = "ok", .spend = 0 };
+    try swarm_inst.register(producer.agent());
+    try swarm_inst.register(consumer.agent());
+
+    var result = try swarm_inst.run(.{ .id = "shared_cap", .instruction = "work" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings(long_reply, result.outputs[0].content);
+    try std.testing.expect(consumer.observed_previous_len > 0);
+    const observed = consumer.observed_previous_buf[0..consumer.observed_previous_len];
+    try std.testing.expect(std.mem.startsWith(u8, observed, "[..."));
+    try std.testing.expect(std.mem.endsWith(u8, observed, long_reply[long_reply.len - 12 ..]));
+    try std.testing.expect(observed.len < long_reply.len);
 }

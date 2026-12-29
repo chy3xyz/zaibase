@@ -279,8 +279,12 @@ fn sendStreamStd(allocator: std.mem.Allocator, io: std.Io, request: HttpRequest,
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
 
-    var stream_buffer: [4096]u8 = undefined;
-    var writer = SinkWriter.init(sink, &stream_buffer);
+    // Use an unbuffered SinkWriter: every chunk the HTTP body reader produces
+    // (a socket read / decoded chunk) is handed to the sink immediately.
+    // Buffering here would delay SSE events until 4 KiB arrived or the stream
+    // ended.
+    var empty_buffer: [0]u8 = .{};
+    var writer = SinkWriter.init(sink, &empty_buffer);
     _ = reader.streamRemaining(&writer.writer) catch |err| switch (err) {
         error.WriteFailed => return if (writer.aborted) error.StreamAborted else error.TransportError,
         error.ReadFailed => return error.TransportError,

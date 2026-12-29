@@ -4,7 +4,8 @@
 
 ```bash
 zig build                  # compile
-zig build test             # run tests
+zig build test             # run unit tests (src/) + integration tests (tests/)
+zig build bench            # ReleaseSmall benchmark + binary-size gate
 zig-out/bin/logging-basic  # run a logging example
 ```
 
@@ -34,9 +35,9 @@ logger.info("hello zaibase", &.{});
 | Document | Covers |
 |----------|--------|
 | `architecture/logging.md` | LogLevel, LogRecord, LogField, logger API, redaction, all sink types, observability integration |
-| `architecture/memory.md` | MemoryStore vtable, MemoryEntry, MemoryQuery, EpisodicMemory |
-| `architecture/evolution.md` | Experience, ExperienceOutcome, NativeExperienceStore, SimpleLearner, Insight, self-improvement loop |
-| `architecture/agentkit.md` | Provider interface, streaming/retries, agent execution loop, swarm coordination (cancellation, snapshots/resume, concurrency caps, nested teams), RAG |
+| `architecture/memory.md` | MemoryStore vtable, MemoryEntry, MemoryQuery, EpisodicMemory, FileMemoryStore |
+| `architecture/evolution.md` | Experience, ExperienceOutcome, NativeExperienceStore, SimpleLearner, Insight, self-improvement loop, durable ledger/recovery, two-stage promotion gate, content-addressed change versions/rollback |
+| `architecture/agentkit.md` | Provider interface, streaming/retries, agent execution loop, context compaction, progressive tool exposure, tool executor bridge & policy, swarm coordination (token budget, shared output cap, cancellation, snapshots/resume, concurrency caps, nested teams), RAG |
 | `architecture/tooling.md` | Tool registry, tool runner, script host, MCP client/server |
 | `architecture/workflow.md` | Workflow steps, failure isolation, checkpoint persistence and resume |
 
@@ -44,4 +45,7 @@ logger.info("hello zaibase", &.{});
 
 - Source: `src/`
 - Examples: `examples/`
+- Integration tests & benchmarks: `tests/`
 - Conventions: `references/RULES.md`
+- Contributing: `CONTRIBUTING.md` · Security: `SECURITY.md` · Changelog: `CHANGELOG.md`
+- License: MIT (`LICENSE`)

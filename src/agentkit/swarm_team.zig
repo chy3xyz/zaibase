@@ -62,7 +62,10 @@ pub const SwarmTeam = struct {
             }
         }
 
-        var result = self.swarm.run(task) catch |err| {
+        var result = (if (ctx.budget) |budget|
+            self.swarm.runWithBudget(task, budget)
+        else
+            self.swarm.run(task)) catch |err| {
             if (err == error.SwarmCancelled) return error.AgentCancelled;
             return err;
         };
@@ -284,4 +287,56 @@ test "swarm team releases child results with the child allocator" {
     try std.testing.expectEqual(@as(usize, 1), result.outputs.len);
     try std.testing.expectEqualStrings("child output", result.outputs[0].content);
     try std.testing.expectEqualStrings("child output", result.consensus.?);
+}
+
+const SpendAgent = struct {
+    role: []const u8,
+    reply: []const u8,
+    spend: u64,
+    calls: usize = 0,
+
+    fn run(ptr: *anyopaque, ctx: *const swarm.SwarmContext) anyerror![]u8 {
+        const self: *SpendAgent = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        ctx.chargeTokens(self.spend);
+        return ctx.allocator.dupe(u8, self.reply);
+    }
+
+    fn agent(self: *SpendAgent) swarm.SwarmAgent {
+        return .{ .role = self.role, .ptr = @ptrCast(self), .vtable = &.{ .run = run } };
+    }
+};
+
+test "swarm team shares the parent token budget" {
+    var child = swarm.Swarm.init(std.testing.allocator);
+    defer child.deinit();
+    child.strategy = .sequential;
+    var c1 = SpendAgent{ .role = "c1", .reply = "c1", .spend = 6 };
+    var c2 = SpendAgent{ .role = "c2", .reply = "c2", .spend = 6 };
+    var c3 = SpendAgent{ .role = "c3", .reply = "c3", .spend = 6 };
+    try child.register(c1.agent());
+    try child.register(c2.agent());
+    try child.register(c3.agent());
+
+    var team = SwarmTeam{ .swarm = &child, .role = "team" };
+    var follower = SpendAgent{ .role = "follower", .reply = "after", .spend = 0 };
+    var parent = swarm.Swarm.init(std.testing.allocator);
+    defer parent.deinit();
+    parent.strategy = .sequential;
+    parent.token_budget = 10;
+    try parent.register(team.agent());
+    try parent.register(follower.agent());
+
+    var result = try parent.run(.{ .id = "team_budget", .instruction = "work" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(result.budget_exhausted);
+    try std.testing.expectEqual(@as(u64, 12), result.tokens_used);
+    try std.testing.expectEqual(@as(usize, 1), result.outputs.len);
+    try std.testing.expectEqualStrings("team", result.outputs[0].role);
+    try std.testing.expectEqualStrings("c1\n---\nc2", result.outputs[0].content);
+    try std.testing.expectEqual(@as(usize, 1), c1.calls);
+    try std.testing.expectEqual(@as(usize, 1), c2.calls);
+    try std.testing.expectEqual(@as(usize, 0), c3.calls);
+    try std.testing.expectEqual(@as(usize, 0), follower.calls);
 }

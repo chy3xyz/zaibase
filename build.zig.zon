@@ -6,6 +6,10 @@
     .dependencies = .{},
     .paths = .{
         "README.md",
+        "LICENSE",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
         "build.zig",
         "build.zig.zon",
         "src",

@@ -1,38 +1,20 @@
-//! Demonstrates the agent runtime: a scripted provider, one tool and one run.
-//!
-//! The echo provider plays the model. It first asks for a tool call; the
-//! runtime executes the tool, feeds the result back and asks again; the
-//! provider's second scripted reply is the final answer.
+//! Demonstrates the agent runtime wired to the tooling substrate: a scripted
+//! provider asks for a `weather.get` tool call, the runtime executes it through
+//! `AgentToolExecutor` (ToolRegistry + ToolRunner + schema validation), feeds
+//! the result back and receives the final answer.
 
 const std = @import("std");
 const zaibase = @import("zaibase");
 
-/// One local tool exposed to the agent.
-///
-/// The runtime dupe()s whatever execute() returns, so the tool owns the
-/// buffer it allocates: it keeps the previous result and frees it on the
-/// next call and on deinit.
+/// Local tool registered in the tooling registry.
 const WeatherTool = struct {
-    const Self = @This();
-
-    allocator: std.mem.Allocator,
-    last_result: ?[]u8 = null,
-
-    fn execute(ptr: *anyopaque, tool_name: []const u8, arguments: []const u8) zaibase.ToolExecutionError![]const u8 {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        if (!std.mem.eql(u8, tool_name, "weather.get")) return error.ToolExecutionRejected;
-        if (self.last_result) |old| self.allocator.free(old);
-        self.last_result = try std.fmt.allocPrint(self.allocator, "{{\"tool\":\"{s}\",\"arguments\":{s}}}", .{ tool_name, arguments });
-        return self.last_result.?;
-    }
-
-    fn deinit(self: *Self) void {
-        if (self.last_result) |old| self.allocator.free(old);
-        self.last_result = null;
-    }
-
-    fn executor(self: *Self) zaibase.ToolExecutor {
-        return .{ .ptr = @ptrCast(self), .vtable = &.{ .execute = execute } };
+    fn call(ctx: *const zaibase.tooling.ToolContext) ![]u8 {
+        const city = ctx.param("city").?.value.string;
+        return std.fmt.allocPrint(
+            ctx.allocator,
+            "{{\"city\":\"{s}\",\"forecast\":\"sunny\",\"temperature_c\":22}}",
+            .{city},
+        );
     }
 };
 
@@ -49,6 +31,23 @@ pub fn main() !void {
     const io = std.Io.Threaded.global_single_threaded.*.io();
     const stdout = std.Io.File.stdout();
 
+    var registry = zaibase.tooling.ToolRegistry.init(allocator);
+    defer registry.deinit();
+    const params = [_]zaibase.core.validation.FieldDefinition{
+        .{ .key = "city", .required = true, .value_kind = .string },
+    };
+    try registry.register(.{
+        .id = "weather.get",
+        .description = "Return the current weather for a city.",
+        .params = params[0..],
+        .native_handler = WeatherTool.call,
+    });
+
+    var effects_runtime = zaibase.EffectsRuntime.init(.{});
+    var runner = zaibase.tooling.ToolRunner.init(allocator, &registry, &effects_runtime, null, null, null);
+    var tool_executor = zaibase.AgentToolExecutor.init(allocator, &runner);
+    defer tool_executor.deinit();
+
     // Scripted model: step 1 asks for a tool call, step 2 answers.
     const script = [_]zaibase.ScriptedResponse{
         .{
@@ -62,16 +61,13 @@ pub fn main() !void {
     };
 
     var provider = zaibase.EchoProvider.init(allocator, &script);
+    defer provider.deinit();
     var runtime = zaibase.AgentRuntime.init(allocator, provider.provider(), .{
         .budget = .{ .max_iterations = 5 },
         .context_window = .{ .max_tokens = 8, .compression_threshold = 0.5 },
         .callbacks = .{ .ctx = @ptrCast(&compress_count), .on_compress = onCompress },
     });
-    defer provider.deinit();
-
-    var weather = WeatherTool{ .allocator = allocator };
-    defer weather.deinit();
-    runtime.setToolExecutor(weather.executor());
+    runtime.setToolExecutor(tool_executor.executor());
 
     const messages = [_]zaibase.Message{
         .{ .role = .system, .content = "You are a helpful assistant." },
@@ -84,7 +80,7 @@ pub fn main() !void {
         .tools = &.{.{
             .name = "weather.get",
             .description = "Return the current weather for a city.",
-            .parameters_schema = "{\"type\":\"object\"}",
+            .parameters_schema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
         }},
     });
     defer result.deinit(allocator);
@@ -101,15 +97,19 @@ pub fn main() !void {
         try stdout.writeStreamingAll(io, "\n");
     }
 
+    const iterations_text = try std.fmt.allocPrint(allocator, "{d}", .{result.iterations});
+    defer allocator.free(iterations_text);
     try stdout.writeStreamingAll(io, "iterations: ");
-    try stdout.writeStreamingAll(io, try std.fmt.allocPrint(allocator, "{d}", .{result.iterations}));
+    try stdout.writeStreamingAll(io, iterations_text);
     try stdout.writeStreamingAll(io, "\n");
     try stdout.writeStreamingAll(io, "stop_reason: ");
     try stdout.writeStreamingAll(io, result.stop_reason.asText());
     try stdout.writeStreamingAll(io, "\n");
     if (result.content) |content| {
+        const compress_text = try std.fmt.allocPrint(allocator, "{d}", .{compress_count});
+        defer allocator.free(compress_text);
         try stdout.writeStreamingAll(io, "compress_events: ");
-        try stdout.writeStreamingAll(io, try std.fmt.allocPrint(allocator, "{d}", .{compress_count}));
+        try stdout.writeStreamingAll(io, compress_text);
         try stdout.writeStreamingAll(io, "\n");
 
         try stdout.writeStreamingAll(io, "answer: ");

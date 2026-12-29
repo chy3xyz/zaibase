@@ -38,6 +38,12 @@ jobs:
         run: zig build
 
       # std.testing.allocator enforces the 0-leak / 0-crash rules from
-      # references/RULES.md: any leak or crash fails this step.
+      # references/RULES.md: any leak or crash fails this step. The step now
+      # runs both the unit tests (src/) and the integration tests (tests/),
+      # including loopback HTTP/SSE, MCP stdio and workflow resume.
       - name: Test
         run: zig build test
+
+      # ReleaseSmall benchmark report + binary-size gate (512 KiB).
+      - name: Benchmark and size gate
+        run: zig build bench

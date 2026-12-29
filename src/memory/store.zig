@@ -87,6 +87,8 @@ pub const MemoryStore = struct {
         OutOfMemory,
         EntryAlreadyExists,
         EntryNotFound,
+        /// The backing storage could not be read or written (file stores).
+        StorageFailure,
     } || std.mem.Allocator.Error;
 
     pub fn store(self: MemoryStore, entry: MemoryEntry) StoreError!void {

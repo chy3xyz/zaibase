@@ -1,16 +1,35 @@
 # zaibase
 
+[![CI](https://github.com/chy3xyz/zaibase/actions/workflows/ci.yml/badge.svg)](https://github.com/chy3xyz/zaibase/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Zig](https://img.shields.io/badge/zig-0.17.1-orange.svg)](https://ziglang.org/)
+
 zaibase — Zig AI development base code. Provides shared foundational capabilities for `ourclaw` and other Zig applications.
 
 > **Prerequisite:** use Zig 0.17.1 for build and tests.
+
+## Positioning
+
+zaibase is a **zero-dependency Zig substrate library** (`build.zig.zon` has
+`.dependencies = .{}`), not a ready-to-run agent binary. It supplies the
+building blocks — logging, memory, tooling/MCP, workflows, agent providers,
+agent runtime, swarm, RAG, evolution — and leaves prompt assembly, model
+routing, channels, gateways, approval UX and deployment to the product layer.
+
+Compared with standalone assistant runtimes (for example NullClaw, a single
+binary with chat channels and a gateway, or KrillClaw, a tiny edge-focused
+agent binary under BSL 1.1), zaibase is aimed at Zig projects that want
+to embed these mechanics as a library on the standard library alone; a
+single-binary assistant is a product that could be built on top of it. This
+is a scope difference, not a claim that one replaces the other.
 
 ## What's Included
 
 | Module | Area | Status |
 |--------|------|--------|
 | `src/core/logging/` | Structured logging (zero external deps) | ✅ Production-ready |
-| `src/memory/` | Agent episodic memory store | ✅ Active |
-| `src/evolution/` | Self-evolution — experience recording, learner, RSI loop | ✅ Active |
+| `src/memory/` | Agent memory store (in-memory + JSONL file-backed) | ✅ Active |
+| `src/evolution/` | Self-evolution — experience recording, learner, RSI loop, ledger/recovery, promotion gate, change versions | ✅ Active |
 | `src/servicekit/` | Service vtable interface + lifecycle manager | ✅ Active |
 | `src/core/validation/` | Config & request validation | ✅ Active |
 | `src/observability/` | Traces, metrics, observers | ✅ Active |
@@ -21,9 +40,77 @@ zaibase — Zig AI development base code. Provides shared foundational capabilit
 | `src/effects/` | File I/O, process runner, clock, HTTP client | ✅ Active |
 | `src/tooling/` | MCP client/server, script host, tool registry | ✅ Active |
 | `src/workflow/` | Workflow steps, failure isolation, checkpoint resume | ✅ Active |
-| `src/agentkit/` | Providers, agent loop, swarm coordination, RAG | ✅ Active |
+| `src/agentkit/` | Providers, agent loop, context compaction, progressive tools, tool executor bridge, swarm coordination, RAG | ✅ Active |
 
 ## Recent Changes
+
+### RSI Durability, Promotion Gate & Change Versions
+
+- **Durable improvement ledger** (`evolution.Ledger` / `ImprovementLedger`):
+  append-only JSONL journal for `run.started`, `proposal.evaluated`,
+  `run.completed` and `run.paused`; `SelfImprovementLoop` writes to it on a
+  best-effort basis (`ImprovementReport.ledger_dropped`), `loadAll` reloads
+  history, and `recover` marks unfinished runs paused once without ever
+  re-running them
+- **Two-stage promotion gate** (`evolution.TwoStageGate`): deterministic
+  `continuous_two_stage_v2`-style policy over frozen-baseline vs candidate
+  scores — per-target gain above `min_improvement`, independent full
+  evaluation with target-still-improved, non-target regression budget and
+  strictly higher mean, plus an evidence threshold; `outcomeFromGate` bridges
+  it to `EvaluationOutcome`, and `HistoricalRateEvaluator.min_samples` /
+  `EvaluationOutcome.sample_count` add evidence sample gating
+- **Content-addressed change versions** (`evolution.ChangeRegistry`): SHA-256
+  (`target + change`) version ids, immutable records, atomic active-pointer
+  persistence, hash verification before activate/rollback, active-run rollback
+  guard, and old-pointer restoration when a pointer write fails
+
+### Token-Saving Swarm & Context Controls
+
+- **Context compaction** (`agentkit.ContextCompaction`, opt-in): truncates
+  oversized tool results stored in the model-visible history (full result
+  stays in `tool_invocations`; `protected_tools` exempt, UTF-8 safe) and trims
+  the oldest non-system messages when the context window crosses its
+  threshold, keeping system + recent messages; `AgentRunResult.compactions`
+  reports how often it ran
+- **Progressive tool exposure** (`agentkit.ToolExposure`, opt-in): the runtime
+  exposes only `direct` tools plus a `tool_search` meta-tool; deferred tool
+  schemas are activated on demand (`search` / `list` / `get_schema`) and added
+  to the next request, and `tool_search` disappears once everything is active
+- **Swarm token budget & shared output cap**: `Swarm.token_budget` creates a
+  thread-safe `TokenBudget` shared through `SwarmContext`; `RuntimeAgent`
+  reports provider usage automatically, the swarm stops scheduling further
+  agents/rounds when exhausted (`SwarmRunResult.budget_exhausted`,
+  `tokens_used`, `swarm.budget_exhausted` event), and
+  `Swarm.max_shared_output_bytes` bounds the `previous_output` view handed to
+  the next agent without altering recorded outputs; nested `SwarmTeam` runs
+  share the parent budget via `Swarm.runWithBudget`
+
+### Licensing, Integration Tests, Tool Bridge & File Memory
+
+- **MIT license and community docs**: added `LICENSE` (MIT),
+  `CONTRIBUTING.md`, `SECURITY.md` and `CHANGELOG.md`
+- **End-to-end integration tests** (`tests/integration.zig`, wired into
+  `zig build test`): real loopback HTTP retry (500 → 200) and incremental SSE
+  delivery over a socket, an MCP stdio client talking to a real subprocess,
+  and a workflow resuming from a `FileCheckpointStore` across runner
+  instances
+- **Benchmark + size gate**: `zig build bench` builds `tests/bench.zig` with
+  ReleaseSmall, prints swarm/RAG/logging timings and fails if the binary
+  exceeds 512 KiB (currently ~230 KiB)
+- **Tool bridge** (`src/agentkit/tool_executor_bridge.zig`):
+  `AgentToolExecutor` maps model tool calls onto `ToolRegistry` +
+  `ToolRunner` (JSON arguments → schema-validated `ValidationField`s,
+  authority enforcement), with a `ToolPolicy` allow/deny/approval gate;
+  `examples/agent_runtime_demo.zig` now uses it
+- **Persistent memory** (`src/memory/file_store.zig`): `FileMemoryStore`
+  stores entries as JSONL, rewrites atomically on every mutation, trims to an
+  optional capacity, and surfaces `StorageFailure` / `InvalidEntry`
+- **Streaming fix**: `effects.HttpClient.sendStream` now forwards network
+  chunks through an unbuffered sink writer, so small SSE events are delivered
+  immediately instead of at end of stream
+- **CI & release workflows**: CI runs format, build, tests and `zig build
+  bench` on Ubuntu and macOS; a `v*` tag triggers a release job that packages
+  the ReleaseSmall `zaibase` `linux-x86_64` binary with `SHA256SUMS`
 
 ### Swarm Concurrency & Teams
 
@@ -133,7 +220,7 @@ zaibase — Zig AI development base code. Provides shared foundational capabilit
 ### Agent Memory & Evolution
 
 - **`src/memory/`** — `MemoryStore` vtable interface + `EpisodicMemory` ring-buffer implementation with tag/timestamp queries
-- **`src/evolution/`** — `Experience` recording, `NativeExperienceStore`, `SimpleLearner` that extracts success-rate insights from past actions
+- **`src/evolution/`** — `Experience` recording, `NativeExperienceStore`, `SimpleLearner` that extracts success-rate insights from past actions, plus the RSI improvement loop, durable ledger/recovery, two-stage promotion gate and content-addressed change registry
 
 ### Swarm Coordination & Self-Improvement
 
@@ -154,7 +241,16 @@ zaibase — Zig AI development base code. Provides shared foundational capabilit
   role / blackboard so sequential and debate swarms can chain prompts
 - **`src/evolution/improvement.zig`** — RSI loop: insights → improvement proposals →
   evaluation → ledger, bounded by rounds/proposals and gated by an evaluator;
-  `HistoricalRateEvaluator` scores proposals from past performance
+  `HistoricalRateEvaluator` scores proposals from past performance and supports
+  `min_samples` evidence gating
+- **`src/evolution/ledger.zig`** — append-only JSONL ledger (`run.started`,
+  `proposal.evaluated`, `run.completed`, `run.paused`) plus reconcile-only
+  recovery that pauses interrupted runs without re-running them
+- **`src/evolution/gate.zig`** — deterministic `TwoStageGate` promotion policy
+  (frozen-baseline target gate, independent full evaluation with regression
+  budget and strict mean improvement, evidence check)
+- **`src/evolution/versioning.zig`** — `ChangeRegistry` content-addressed
+  versions, active pointer, hash verification and guarded rollback
 
 All of it stays substrate-only: prompt assembly, model routing and applying a
 change remain in the product layer.
@@ -193,34 +289,82 @@ logger.info("request completed", &.{
 });
 ```
 
+### Use as a dependency
+
+```zig
+// build.zig.zon
+.dependencies = .{
+    .zaibase = .{
+        .url = "https://github.com/chy3xyz/zaibase/archive/<commit>.tar.gz",
+        .hash = "...",
+    },
+},
+```
+
+```zig
+// build.zig
+const zaibase = b.dependency("zaibase", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("zaibase", zaibase.module("zaibase"));
+```
+
+Then import it in your code (`const zaibase = @import("zaibase");`). The
+package has no external dependencies and builds from the Zig 0.17.1 standard
+library alone.
+
+### Agent loop with tools
+
+```zig
+var executor = zaibase.AgentToolExecutor.initPolicy(allocator, &runner, .{
+    .allowed = &.{ "weather.get" },
+    .denied = &.{"shell.exec"},
+});
+defer executor.deinit();
+
+var runtime = zaibase.AgentRuntime.init(allocator, provider.provider(), .{});
+runtime.setToolExecutor(executor.executor());
+```
+
+`examples/agent_runtime_demo.zig` runs this loop end to end offline (scripted
+`EchoProvider` → `ToolRegistry`/`ToolRunner` → final answer).
+`examples/swarm_demo.zig` demonstrates parallel fan-out, nested teams,
+cancellation and snapshot resume; `examples/` holds all 16 runnable demos.
+
 ## Documentation
 
 - [Logging Reference](docs/architecture/logging.md) — logger API, redaction, sinks
-- [Memory Reference](docs/architecture/memory.md)
-- [Evolution Reference](docs/architecture/evolution.md) — experiences, learner, RSI loop
-- [Agent Kit Reference](docs/architecture/agentkit.md) — providers, streaming/retries, agent loop, swarm, RAG
+- [Memory Reference](docs/architecture/memory.md) — `EpisodicMemory`, `FileMemoryStore`
+- [Evolution Reference](docs/architecture/evolution.md) — experiences, learner, RSI loop, durable ledger/recovery, two-stage gate, change versions/rollback
+- [Agent Kit Reference](docs/architecture/agentkit.md) — providers, streaming/retries, agent loop, tool executor bridge, swarm, RAG
 - [Tooling Reference](docs/architecture/tooling.md) — tools, runner, MCP, transports
 - [Workflow Reference](docs/architecture/workflow.md) — steps, failure isolation, checkpoint resume
 - [docs/README.md](docs/README.md) — Full document index
 - `examples/` — Runnable demo programs
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## Build & Test
 
 ```bash
 zig build          # compile the framework and every example
-zig build test     # run all tests
-zig build fmt      # check formatting of src/ and examples/
+zig build test     # unit tests (src/) + integration tests (tests/)
+zig build fmt      # check formatting of src/, examples/ and tests/
+zig build bench    # ReleaseSmall benchmark report + 512 KiB binary-size gate
 ```
 
-All 348 unit tests pass on Zig 0.17.1 (macOS and Linux).
+All 390 unit tests and 4 integration tests pass on Zig 0.17.1 (macOS); the CI
+matrix runs the same suite on Ubuntu and macOS. Integration tests live in
+`tests/integration.zig` (loopback HTTP retry and incremental SSE, MCP stdio
+subprocess, file-checkpoint workflow resume) with a small loopback helper in
+`tests/support/loopback.zig`; `tests/bench.zig` is the benchmark/size-gate
+program. CI also runs `zig build bench`, and the `Release` workflow publishes
+the ReleaseSmall `linux-x86_64` `zaibase` binary with checksums on `v*` tags.
 
 ## Project Structure
 
 ```
 src/
 ├── core/          # Core types: logging, validation, error, security
-├── memory/        # Agent memory store (MemoryStore vtable + EpisodicMemory)
-├── evolution/     # Self-evolution (Experience + Learner/Insight)
+├── memory/        # Agent memory store (MemoryStore vtable + EpisodicMemory + FileMemoryStore)
+├── evolution/     # Self-evolution (Experience + Learner/Insight + ledger/gate/versioning)
 ├── servicekit/    # Service vtable interface + ServiceManager
 ├── config/        # Configuration store & write pipeline
 ├── effects/       # Side-effect abstractions: file I/O, process, clock, HTTP
@@ -230,6 +374,14 @@ src/
 ├── contracts/     # Shared envelopes, capability manifests
 ├── tooling/       # MCP client/server, script host, tool registry & runner
 ├── workflow/      # Workflow steps, failure isolation, checkpoint resume
-├── agentkit/      # Providers, agent runtime, swarm, RAG
+├── agentkit/      # Providers, agent runtime, tool executor bridge, swarm, RAG
 └── root.zig       # Public module exports
+tests/
+├── integration.zig       # End-to-end tests (loopback HTTP/SSE, MCP stdio, workflow resume)
+├── bench.zig             # ReleaseSmall benchmark + binary-size gate
+└── support/loopback.zig  # Minimal loopback HTTP server helper
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

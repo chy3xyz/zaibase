@@ -83,6 +83,10 @@ pub const RuntimeAgent = struct {
         });
         defer result.deinit(self.allocator);
 
+        // Report provider usage to the swarm's shared token budget (no-op
+        // when the context has no budget).
+        ctx.chargeTokens(result.usage.total());
+
         const content = result.content orelse return self.allocator.dupe(u8, "");
         return self.allocator.dupe(u8, content);
     }
@@ -93,6 +97,7 @@ pub const RuntimeAgent = struct {
 const MockProvider = struct {
     allocator: std.mem.Allocator,
     answer: []const u8 = "runtime answer",
+    usage: llm.TokenUsage = .{},
 
     fn complete(ptr: *anyopaque, request: llm.CompletionRequest) llm.ProviderError!llm.CompletionResponse {
         const self: *MockProvider = @ptrCast(@alignCast(ptr));
@@ -103,7 +108,7 @@ const MockProvider = struct {
 
         return .{
             .content = try arena.allocator().dupe(u8, self.answer),
-            .usage = .{},
+            .usage = self.usage,
             .arena = arena,
         };
     }
@@ -280,4 +285,32 @@ test "runtime agent reports a missing message builder" {
     try swarm_inst.register(agent.asSwarmAgent());
 
     try std.testing.expectError(error.MessageBuilderMissing, swarm_inst.run(.{ .id = "t_missing", .instruction = "nothing" }));
+}
+
+test "runtime agent reports provider usage to the swarm token budget" {
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .answer = "ok",
+        .usage = .{ .prompt_tokens = 3, .completion_tokens = 4 },
+    };
+    var runtime = runtime_mod.AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{});
+
+    var a = RuntimeAgent.init(std.testing.allocator, &runtime, .{ .build = buildMessages }, "test-model", "a");
+    var b = RuntimeAgent.init(std.testing.allocator, &runtime, .{ .build = buildMessages }, "test-model", "b");
+    var c = RuntimeAgent.init(std.testing.allocator, &runtime, .{ .build = buildMessages }, "test-model", "c");
+
+    var swarm_inst = swarm.Swarm.init(std.testing.allocator);
+    defer swarm_inst.deinit();
+    swarm_inst.strategy = .sequential;
+    swarm_inst.token_budget = 10;
+    try swarm_inst.register(a.asSwarmAgent());
+    try swarm_inst.register(b.asSwarmAgent());
+    try swarm_inst.register(c.asSwarmAgent());
+
+    var result = try swarm_inst.run(.{ .id = "t_budget", .instruction = "plan" });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(result.budget_exhausted);
+    try std.testing.expectEqual(@as(u64, 14), result.tokens_used);
+    try std.testing.expectEqual(@as(usize, 2), result.outputs.len);
 }

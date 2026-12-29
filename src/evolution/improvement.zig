@@ -15,6 +15,8 @@ const core = @import("../core/root.zig");
 const runtime = @import("../runtime/root.zig");
 const learner_mod = @import("learner.zig");
 const exp_mod = @import("experience.zig");
+const ledger_mod = @import("ledger.zig");
+const gate_mod = @import("gate.zig");
 
 /// Lifecycle of a single improvement proposal.
 pub const ProposalStatus = enum {
@@ -58,7 +60,19 @@ pub const EvaluationOutcome = struct {
     score: f64 = 0.0,
     /// Why the proposal was accepted or rejected.
     reason: []const u8 = "",
+    /// Number of evidence samples the evaluator inspected. Zero means the
+    /// evaluator did not report a sample count.
+    sample_count: usize = 0,
 };
+
+/// Convert a two-stage promotion decision into an evaluator outcome.
+pub fn outcomeFromGate(decision: gate_mod.Decision) EvaluationOutcome {
+    return .{
+        .accepted = decision.accepted,
+        .score = decision.score,
+        .reason = decision.reason,
+    };
+}
 
 /// Evaluates improvement proposals.
 ///
@@ -106,6 +120,15 @@ pub const StopReason = enum {
     target_reached,
     /// The evaluator failed.
     evaluation_failed,
+
+    pub fn asText(self: StopReason) []const u8 {
+        return switch (self) {
+            .rounds_exhausted => "rounds_exhausted",
+            .no_insights => "no_insights",
+            .target_reached => "target_reached",
+            .evaluation_failed => "evaluation_failed",
+        };
+    }
 };
 
 /// Result of an improvement run.
@@ -117,6 +140,8 @@ pub const ImprovementReport = struct {
     accepted_count: usize = 0,
     rejected_count: usize = 0,
     deferred_count: usize = 0,
+    /// Ledger appends that failed during the run (writes are best effort).
+    ledger_dropped: usize = 0,
     stop_reason: StopReason = .rounds_exhausted,
 
     pub fn deinit(self: *ImprovementReport, allocator: std.mem.Allocator) void {
@@ -135,6 +160,8 @@ pub const ImprovementConfig = struct {
     min_score: f64 = 0.5,
     /// Stop early once this many proposals have been accepted.
     target_accepted: usize = 1,
+    /// Promotion policy version recorded in the ledger's run.started entry.
+    policy_version: []const u8 = "",
 };
 
 /// Evaluator that judges a proposal by the historical success rate of the
@@ -149,6 +176,8 @@ pub const HistoricalRateEvaluator = struct {
     window: usize = 50,
     /// Rate above which "keep using it" is considered justified.
     min_rate: f64 = 0.5,
+    /// Minimum number of matching samples required before any verdict.
+    min_samples: usize = 1,
 
     const Self = @This();
 
@@ -178,7 +207,10 @@ pub const HistoricalRateEvaluator = struct {
         }
 
         if (total == 0) {
-            return .{ .accepted = false, .score = 0.0, .reason = "no samples for the target" };
+            return .{ .accepted = false, .score = 0.0, .reason = "no samples for the target", .sample_count = 0 };
+        }
+        if (total < self.min_samples) {
+            return .{ .accepted = false, .score = 0.0, .reason = "insufficient samples for the target", .sample_count = total };
         }
 
         const rate = @as(f64, @floatFromInt(success)) / @as(f64, @floatFromInt(total));
@@ -189,6 +221,7 @@ pub const HistoricalRateEvaluator = struct {
             .accepted = accepted,
             .score = rate,
             .reason = "historical success rate",
+            .sample_count = total,
         };
     }
 };
@@ -206,6 +239,13 @@ pub const SelfImprovementLoop = struct {
     on_accepted_ctx: ?*anyopaque = null,
     event_bus: ?runtime.EventBus = null,
     logger: ?*core.logging.Logger = null,
+    /// Optional durable ledger; appends are best effort and failures are
+    /// counted in `ImprovementReport.ledger_dropped`.
+    ledger: ?*ledger_mod.Ledger = null,
+    /// Identifier used for this run in the ledger.
+    run_id: []const u8 = "run",
+    /// Timestamp attached to ledger entries (0 when unset).
+    ts_unix_ms: i64 = 0,
 
     const Self = @This();
 
@@ -227,6 +267,18 @@ pub const SelfImprovementLoop = struct {
     pub fn run(self: *Self) !ImprovementReport {
         var report = ImprovementReport{};
         errdefer report.deinit(self.allocator);
+
+        var ledger_dropped: usize = 0;
+        if (self.ledger) |journal| {
+            journal.append(.{
+                .kind = .run_started,
+                .run_id = self.run_id,
+                .ts_unix_ms = self.ts_unix_ms,
+                .policy_version = self.config.policy_version,
+            }) catch {
+                ledger_dropped += 1;
+            };
+        }
 
         var ledger: std.ArrayListUnmanaged(ProposalRecord) = .empty;
         errdefer {
@@ -270,6 +322,25 @@ pub const SelfImprovementLoop = struct {
                 record.score = outcome.score;
                 record.round = round;
 
+                if (self.ledger) |journal| {
+                    journal.append(.{
+                        .kind = .proposal_evaluated,
+                        .run_id = self.run_id,
+                        .ts_unix_ms = self.ts_unix_ms,
+                        .round = record.round,
+                        .proposal_id = record.proposal.id,
+                        .source = record.proposal.source,
+                        .change = record.proposal.change,
+                        .target = record.proposal.target,
+                        .metric = record.proposal.metric,
+                        .status = record.status.asText(),
+                        .score = record.score,
+                        .reason = record.reason,
+                    }) catch {
+                        ledger_dropped += 1;
+                    };
+                }
+
                 if (accepted) {
                     report.accepted_count += 1;
                     if (self.on_accepted) |hook| hook(self.on_accepted_ctx, proposal);
@@ -298,6 +369,21 @@ pub const SelfImprovementLoop = struct {
         }
 
         report.proposals = try ledger.toOwnedSlice(self.allocator);
+        report.ledger_dropped = ledger_dropped;
+        if (self.ledger) |journal| {
+            journal.append(.{
+                .kind = .run_completed,
+                .run_id = self.run_id,
+                .ts_unix_ms = self.ts_unix_ms,
+                .rounds = report.rounds,
+                .accepted_count = report.accepted_count,
+                .rejected_count = report.rejected_count,
+                .deferred_count = report.deferred_count,
+                .stop_reason = report.stop_reason.asText(),
+            }) catch {
+                report.ledger_dropped += 1;
+            };
+        }
         var accepted_buffer: [32]u8 = undefined;
         const accepted_text = std.fmt.bufPrint(&accepted_buffer, "{d}", .{report.accepted_count}) catch "0";
         try self.emit("evolution.improvement.completed", .{.{ .key = "accepted", .value = accepted_text }});
@@ -521,4 +607,95 @@ test "improvement loop notifies the product about accepted proposals" {
 
     try std.testing.expectEqual(@as(usize, 1), accepted_count);
     try std.testing.expectEqual(StopReason.target_reached, report.stop_reason);
+}
+
+test "historical rate evaluator enforces a minimum sample count" {
+    var store = exp_mod.NativeExperienceStore.init(std.testing.allocator, 16);
+    defer store.deinit();
+
+    try store.record(.{ .id = "e1", .action = "tool.thin", .context_json = "{}", .outcome = .success });
+    try store.record(.{ .id = "e2", .action = "tool.thin", .context_json = "{}", .outcome = .success });
+
+    var evaluator = HistoricalRateEvaluator.init(&store);
+    evaluator.min_samples = 3;
+
+    const outcome = try evaluator.asEvaluator().evaluate(std.testing.allocator, .{
+        .id = "p1",
+        .source = "tool.thin success rate",
+        .change = "continue using",
+        .target = "tool.thin",
+    });
+    try std.testing.expect(!outcome.accepted);
+    try std.testing.expectEqual(@as(usize, 2), outcome.sample_count);
+    try std.testing.expectEqualStrings("insufficient samples for the target", outcome.reason);
+
+    evaluator.min_samples = 2;
+    const accepted = try evaluator.asEvaluator().evaluate(std.testing.allocator, .{
+        .id = "p2",
+        .source = "tool.thin success rate",
+        .change = "continue using",
+        .target = "tool.thin",
+    });
+    try std.testing.expect(accepted.accepted);
+    try std.testing.expectEqual(@as(usize, 2), accepted.sample_count);
+}
+
+test "improvement loop writes a durable ledger that survives reload" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/improvement.jsonl", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(path);
+
+    var learner = TestLearner{ .insight_count = 2 };
+    var evaluator = TestEvaluator{ .accept = true, .score = 0.8 };
+    var journal = ledger_mod.Ledger.init(std.testing.allocator, std.testing.io, path);
+
+    {
+        var loop = SelfImprovementLoop.init(
+            std.testing.allocator,
+            .{ .ptr = @ptrCast(&learner), .vtable = &.{ .insights = TestLearner.insights } },
+            .{ .ptr = @ptrCast(&evaluator), .vtable = &.{ .evaluate = TestEvaluator.evaluate } },
+            .{ .max_rounds = 1, .min_score = 0.5, .target_accepted = 99, .policy_version = "promotion-v2" },
+        );
+        loop.ledger = &journal;
+        loop.run_id = "run-ledger";
+        loop.ts_unix_ms = 1234;
+
+        var report = try loop.run();
+        defer report.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), report.ledger_dropped);
+    }
+
+    var reopened = ledger_mod.Ledger.init(std.testing.allocator, std.testing.io, path);
+    const entries = try reopened.loadAll(std.testing.allocator);
+    defer {
+        for (entries) |*entry| entry.deinit(std.testing.allocator);
+        std.testing.allocator.free(entries);
+    }
+
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    try std.testing.expectEqual(ledger_mod.EntryKind.run_started, entries[0].kind);
+    try std.testing.expectEqualStrings("run-ledger", entries[0].run_id);
+    try std.testing.expectEqualStrings("promotion-v2", entries[0].policy_version);
+    try std.testing.expectEqual(@as(i64, 1234), entries[0].ts_unix_ms);
+    try std.testing.expectEqual(ledger_mod.EntryKind.proposal_evaluated, entries[1].kind);
+    try std.testing.expectEqualStrings("accepted", entries[1].status);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.8), entries[1].score, 0.0001);
+    try std.testing.expectEqualStrings("r0-i1", entries[2].proposal_id);
+    try std.testing.expectEqual(ledger_mod.EntryKind.run_completed, entries[3].kind);
+    try std.testing.expectEqual(@as(usize, 2), entries[3].accepted_count);
+    try std.testing.expectEqualStrings("rounds_exhausted", entries[3].stop_reason);
+}
+
+test "outcomeFromGate mirrors a promotion decision" {
+    const gate = gate_mod.TwoStageGate.init(.{});
+    const cases = [_]gate_mod.CaseComparison{.{ .baseline = 0.4, .candidate = 0.6 }};
+    const decision = gate.evaluate(.{
+        .target_cases = &cases,
+        .full_target_cases = &cases,
+    });
+    const outcome = outcomeFromGate(decision);
+    try std.testing.expect(outcome.accepted);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), outcome.score, 0.0001);
+    try std.testing.expectEqualStrings("promoted", outcome.reason);
 }

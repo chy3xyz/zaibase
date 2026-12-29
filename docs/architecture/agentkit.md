@@ -19,6 +19,9 @@ src/agentkit/
 ├── providers/anthropic.zig # AnthropicProvider: Anthropic Messages API (SSE + retries)
 ├── rag/                 # RAG substrate: embeddings, vector store, chunker, pipeline
 ├── runtime.zig          # AgentRuntime: the execution loop
+├── context_policy.zig   # ContextCompaction: tool result truncation + history trimming
+├── tool_exposure.zig    # ToolExposure: direct tools + tool_search discovery
+├── tool_executor_bridge.zig # AgentToolExecutor + ToolPolicy: ToolRegistry/ToolRunner → ToolExecutor
 ├── swarm.zig            # Swarm coordination substrate
 ├── swarm_team.zig       # SwarmTeam: a nested swarm acting as one agent
 └── experience_recorder.zig # ExperienceRecorder: runs -> evolution store
@@ -108,10 +111,45 @@ var runtime = AgentRuntime.init(allocator, provider, .{
 Every iteration the runtime recomputes the estimate from the current history
 (the value is overwritten, not accumulated) and compares it against
 `max_tokens`. When the usage ratio reaches `compression_threshold`, the runtime
-fires the `on_compress` callback. It never compresses on its own — dropping or
-summarizing history is a product-layer decision. The demo
-(`examples/agent_runtime_demo.zig`) wires a small window and prints how often
-the callback fired.
+fires the `on_compress` callback (observer-style: the callback cannot mutate
+the history). By default it does not compress on its own — prompt rewriting and
+summarization stay in the product layer.
+
+### Context Compaction (opt-in)
+
+Long runs repeatedly send every tool result and old message to the provider.
+`RuntimeConfig.compaction` enables deterministic, model-free compaction inspired
+by long-session context offloading:
+
+```zig
+var runtime = AgentRuntime.init(allocator, provider, .{
+    .context_window = .{ .max_tokens = 200_000, .compression_threshold = 0.8 },
+    .compaction = .{
+        .enabled = true,
+        .max_tool_result_bytes = 4096,        // cap stored tool results (0 = unlimited)
+        .protected_tools = &.{ "read_file", "read_pdf" },
+        .keep_recent_messages = 6,
+        .target_ratio = 0.5,
+    },
+});
+```
+
+- **Tool result truncation**: when a tool result exceeds `max_tool_result_bytes`,
+the content stored in the model-visible `tool` message is cut on a UTF-8
+boundary and suffixed with `truncation_marker` (default
+`"\n...[truncated]"`). Names in `protected_tools` are never truncated. The
+full result remains available in `AgentRunResult.tool_invocations`.
+- **History trimming**: when the context window reaches
+`compression_threshold`, `ContextCompaction.compactHistory` drops the oldest
+non-system messages until the estimate falls to `max_tokens * target_ratio`
+(or only `keep_recent_messages` non-system messages would remain). Leading
+system messages and the newest messages are preserved; orphaned leading
+`tool` messages left by the cut are removed so history stays valid.
+- **Observability**: `AgentRunResult.compactions` counts truncations and trims;
+`on_compress` still fires when the threshold is reached, after compaction has
+updated `ContextWindow.used_tokens`.
+- Compaction only provides mechanics — summarizing old turns with another model
+or storing offloaded payloads externally remains a product-layer decision.
 
 Result:
 
@@ -122,8 +160,101 @@ pub const AgentRunResult = struct {
     usage: llm.TokenUsage = .{},
     stop_reason: AgentStopReason = .completed, // completed | budget_exhausted | provider_error | tool_failed
     tool_invocations: []AgentToolInvocation = &.{},
+    compactions: u32 = 0,
 };
 ```
+
+### Progressive Tool Exposure (opt-in)
+
+When a product registers many tools (for example an MCP registry), sending
+every schema on every call dominates the prompt. `RuntimeConfig.tool_exposure`
+keeps only an explicit *direct* set plus a synthetic `tool_search` meta-tool in
+the provider's `tools` list; the remaining tools stay deferred and are
+activated on demand for the next iteration:
+
+```zig
+var runtime = AgentRuntime.init(allocator, provider, .{
+    .tool_exposure = .{
+        .enabled = true,
+        .direct = &.{ "repo.health", "file.read" },
+        .max_results = 7,
+        .search_tool_name = "tool_search", // reserved while exposure is active
+    },
+});
+```
+
+`tool_search` accepts a JSON object (empty arguments mean `list`):
+
+| Arguments | Result |
+|-----------|--------|
+| `{"query":"weather"}` | Activates the best matching deferred tools (all whitespace-separated terms must match name or description; name hits rank above description hits; exact name matches get a bonus), up to `max_results`. |
+| `{"operation":"list"}` | Lists deferred tool names with descriptions capped at 120 bytes (no schemas). |
+| `{"operation":"get_schema","tool":"name"}` (or `{"tool":"name"}`) | Activates one exact tool. |
+| `{"limit":N}` | Per-call cap clamped to `1..max_results`. |
+
+- Activated tools are appended to the exposed slice for the next provider call;
+their schemas borrow from the caller's `AgentRunRequest.tools`.
+- When every deferred tool is active, `tool_search` is removed from the exposed
+list so the model pays no extra schema for discovery.
+- `tool_search` calls are intercepted by the runtime and never reach the
+injected `ToolExecutor`; they are still recorded in
+`AgentRunResult.tool_invocations`. Invalid arguments and unknown tools return
+`{"error":"..."}` JSON so the model can recover instead of aborting the run.
+- If all tools are direct (or none are deferred), the exposed list equals the
+request's tools and no discovery tool is added. Reserved-name shadowing only
+applies while exposure is enabled.
+
+Both mechanisms follow [JiuwenSwarm](https://github.com/openJiuwen-ai/jiuwenswarm)'s
+ideas (progressive tool disclosure via `tool_search`, large tool message
+offloading and team token budgets); JiuwenSwarm is Apache-2.0 and only the
+concepts were adapted — no code was copied.
+
+### Tool Executor Bridge & Policy
+
+`AgentRuntime` dispatches model tool calls through the erased `ToolExecutor`
+interface. `AgentToolExecutor` (`tool_executor_bridge.zig`) wires that interface
+to the `tooling` substrate so the same registry that serves CLI/MCP also serves
+the agent loop:
+
+- JSON arguments from the model are parsed with `std.json` and converted
+  recursively into `core.validation.ValidationField` / `ValidationValue`
+  (string, integer, float, bool, null, array, nested object), so the tool's
+  declared parameter schema is validated by `ToolRunner` before the handler
+  runs. Empty or `null` arguments mean "no parameters"; any other non-object
+  JSON (for example a bare array) is rejected.
+- Every call builds a `RequestContext` with `source` (default
+  `.service`), `authority` (default `.public` — raise it only when the agent
+  may call operator/admin tools) and an incrementing `request_id`
+  (`agent-tool-N`). The tool's declared `authority` is enforced by
+  `ToolRunner`.
+- Failures on the runner boundary (unknown/invalid tool, schema validation,
+  authority, handler failure) map onto `error.ToolExecutionRejected`; the
+  runtime turns that into `error.ToolExecutionFailed`. Only
+  `error.OutOfMemory` propagates unchanged.
+- The returned slice is owned by the adapter and stays valid until the next
+  `execute` or `deinit`; the runtime copies it immediately.
+
+`ToolPolicy` gates each call before the runner is touched: `denied` wins over
+everything, a non-null `allowed` is a strict allowlist (exact tool ids), and an
+optional `approve(ctx, tool_name, arguments_json) bool` callback can reject a
+call based on the raw arguments (for example a host-confirmation hook).
+
+```zig
+var executor = AgentToolExecutor.initPolicy(allocator, &runner, .{
+    .allowed = &.{ "weather.get", "repo.health" },
+    .denied = &.{"shell.exec"},
+    .approve = approveTool, // optional host confirmation hook
+});
+defer executor.deinit();
+
+var runtime = AgentRuntime.init(allocator, provider.provider(), .{});
+runtime.setToolExecutor(executor.executor());
+```
+
+`examples/agent_runtime_demo.zig` runs the full loop offline: a scripted
+`EchoProvider` asks for `weather.get`, the adapter validates and executes it
+through `ToolRegistry` + `ToolRunner`, and the runtime feeds the JSON result
+back to the provider for the final answer.
 
 ## Runtime Agent (Swarm ⇄ Runtime)
 
@@ -241,6 +372,47 @@ Failures are reported in `SwarmRunResult.failed` (role, error name and
 `attempts`) instead of being swallowed. `AgentOutput` also records the
 `round` it was produced in and the `attempts` the agent needed.
 
+### Token budget & shared output cap
+
+`Swarm` can bound the tokens a run may spend and the amount of previous output
+forwarded between agents (ideas adapted from JiuwenSwarm's team token budget):
+
+```zig
+var swarm = Swarm.init(allocator);
+swarm.strategy = .sequential;
+swarm.token_budget = 500_000;          // 0 = unlimited (usage is still tracked)
+swarm.max_shared_output_bytes = 8_000; // 0 = unlimited
+```
+
+- `TokenBudget` is a thread-safe counter shared by one run and exposed on
+`SwarmContext.budget`. Agents report usage with `ctx.chargeTokens(tokens)`
+(`RuntimeAgent` automatically charges `AgentRunResult.usage.total()`).
+- Once the budget is exhausted, the swarm stops scheduling further agents or
+debate rounds and returns the partial result; `SwarmRunResult.budget_exhausted`
+is true when the shared budget was exhausted during the run and `tokens_used`
+reports what agents charged during this run. Already running agents are never
+interrupted. Parallel `fan_out` jobs that have not started are skipped
+(emitting `swarm.agent.skipped`); an event `swarm.budget_exhausted` is
+published with `task`, `used` and `limit`.
+- Unlimited runs still create a budget with a very large limit so
+`tokens_used` reports usage whenever agents charge it; `budget_exhausted`
+stays false.
+- Only agents that report usage are counted: `RuntimeAgent` charges
+`AgentRunResult.usage.total()` automatically (`HttpProvider` and
+`AnthropicProvider` parse provider usage; `EchoProvider` reports a fixed 1+1
+per call). Custom agents must call `ctx.chargeTokens`; without it the budget
+cannot see their tokens. The ceiling is checked between dispatches — one
+agent call can overshoot it, and an unbounded parallel `fan_out` may start every
+job before any charge lands.
+- `max_shared_output_bytes` caps only the `SwarmContext.previous_output` view
+handed to the next agent/round in `sequential` and `debate`: the tail is kept
+(UTF-8 safe) with a leading `[...N bytes omitted...]` marker. Recorded outputs
+and snapshots keep their full content.
+- The budget is per run and is not serialized in `SwarmSnapshot`; a resumed
+run starts with a fresh budget. A nested `SwarmTeam` shares the parent's
+budget (via `Swarm.runWithBudget`), so the ceiling configured on the outer
+swarm also bounds child-team tokens.
+
 ### Cancellation
 
 Every `Swarm` owns a `CancelToken` that is handed to each agent through
@@ -334,6 +506,8 @@ try parent.register(team.agent());
 - Child failures flow through the parent's normal failure handling
   (`max_attempts`, `continue_on_error`, `failed` ledger). A cancelled child maps
   to `error.AgentCancelled`, so the parent aborts with `error.SwarmCancelled`.
+  When the parent context carries a token budget, the child run shares it
+  (`Swarm.runWithBudget`) so nested agents charge the parent's ceiling.
 - Parent cancellation is checked before and after the child run; a running
   child is not preempted — call `team.swarm.cancel()` to cancel the child's own
   cooperative token.
@@ -342,10 +516,11 @@ try parent.register(team.agent());
 
 A swarm publishes `swarm.started` (with a `resumed` flag),
 `swarm.agent.started`, `swarm.agent.skipped`, `swarm.agent.failed` (with an
-`error` field), `swarm.agent.completed`, `swarm.cancelled` and
-`swarm.completed` on the runtime event bus; payloads are JSON objects with
-string fields. Publication is observer-style: a failing event bus never aborts
-a run — it sets `swarm.degraded` and increments `swarm.dropped_events`.
+`error` field), `swarm.agent.completed`, `swarm.budget_exhausted` (with `used`
+and `limit`), `swarm.cancelled` and `swarm.completed` on the runtime event bus;
+payloads are JSON objects with string fields. Publication is observer-style: a
+failing event bus never aborts a run — it sets `swarm.degraded` and increments
+`swarm.dropped_events`.
 
 ## Built-in Providers
 
@@ -394,8 +569,10 @@ request and response onto the `LlmProvider` interface.
 > Transport note: `completeStream` uses `effects.HttpClient.sendStream`,
 > which delivers 2xx body bytes to a `StreamSink` as they arrive.
 > `NativeHttpClient` implements `send_stream` by forwarding bytes from the
-> HTTP response reader without buffering the full body, so deltas reach the
-> callback before the response finishes; non-2xx responses never reach the sink.
+> HTTP response reader through an unbuffered writer without buffering the body
+> or the writer, so every decoded chunk (including a small SSE event) reaches
+> the sink immediately rather than at end of stream; non-2xx responses never
+> reach the sink.
 > Injected clients that only implement `send` keep working: `sendStream`
 > falls back to buffering the body and pushing it as one chunk. Streaming
 > retries happen only before any chunk is delivered, so a delta already handed
@@ -434,9 +611,11 @@ defer response.deinit();
   fallback as `HttpProvider`. An Anthropic `error` event aborts the stream
   and surfaces `error.ProviderFailure`.
 
-Testing note: `examples/agent_runtime_demo.zig` still uses `EchoProvider` so it
-runs offline; both HTTP providers are covered by unit tests against a stub
-`HttpClient`.
+Testing note: `examples/agent_runtime_demo.zig` uses `EchoProvider` so it runs
+offline; both HTTP providers are covered by unit tests against a stub
+`HttpClient`, and `tests/integration.zig` exercises `HttpProvider` over a real
+loopback socket (500 → 200 retry and incremental SSE delivery) so the
+transport path is verified end to end.
 
 ## Experience Recorder
 

@@ -41,8 +41,19 @@ pub fn build(b: *std.Build) void {
     root_tests.root_module.addImport("zaibase", lib_mod);
     const run_root_tests = b.addRunArtifact(root_tests);
 
-    const test_step = b.step("test", "Run zaibase unit tests");
+    const integration_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/integration.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    integration_tests.root_module.addImport("zaibase", lib_mod);
+    const run_integration_tests = b.addRunArtifact(integration_tests);
+
+    const test_step = b.step("test", "Run zaibase unit and integration tests");
     test_step.dependOn(&run_root_tests.step);
+    test_step.dependOn(&run_integration_tests.step);
 
     // ── Example executables ────────────────────────────────────────
     // Every example is compiled by "zig build" so a stale example cannot
@@ -79,10 +90,38 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(exe_obj);
     }
 
+    // ── Benchmark + binary-size gate ────────────────────────────────
+    // Compiles a small benchmark program with ReleaseSmall, runs it and
+    // enforces an upper bound on the resulting binary size.
+    const bench_exe = b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    bench_exe.root_module.addImport("zaibase", lib_mod);
+    const run_bench = b.addRunArtifact(bench_exe);
+
+    const size_gate = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "set -e; size=$(wc -c < \"$1\"); limit=524288; " ++
+            "echo \"release-small bench binary: $size bytes (size gate: $limit bytes)\"; " ++
+            "if [ \"$size\" -gt \"$limit\" ]; then echo 'binary size gate failed' >&2; exit 1; fi",
+        "sh",
+    });
+    size_gate.addFileArg(bench_exe.getEmittedBin());
+
+    const bench_step = b.step("bench", "Run the ReleaseSmall benchmark and binary-size gate");
+    bench_step.dependOn(&run_bench.step);
+    bench_step.dependOn(&size_gate.step);
+
     // ── Format check ────────────────────────────────────────────────
     const fmt_step = b.step("fmt", "Check source formatting");
     const fmt = b.addFmt(.{
-        .paths = b.pathList(&.{ "src", "examples" }),
+        .paths = b.pathList(&.{ "src", "examples", "tests" }),
         .check = true,
     });
     fmt_step.dependOn(&fmt.step);

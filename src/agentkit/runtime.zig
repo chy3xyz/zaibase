@@ -5,9 +5,13 @@
 //! it never compresses on its own — the product layer decides what to drop.
 const std = @import("std");
 const llm = @import("llm_provider.zig");
+const context_policy = @import("context_policy.zig");
+const tool_exposure_mod = @import("tool_exposure.zig");
 
 pub const Message = llm.Message;
 pub const ToolCall = llm.ToolCall;
+pub const ContextCompaction = context_policy.ContextCompaction;
+pub const ToolExposure = tool_exposure_mod.ToolExposure;
 
 pub const IterationBudget = struct {
     max_iterations: u32 = 90,
@@ -126,6 +130,14 @@ pub const RuntimeConfig = struct {
     context_window: ContextWindow = .{ .max_tokens = 200_000 },
     callbacks: CallbackSurface = .{},
     stream: bool = false,
+    /// Opt-in context compaction: truncates oversized tool results and trims
+    /// old history when the context window reaches its threshold. Disabled by
+    /// default (the runtime only fires `on_compress` then).
+    compaction: ContextCompaction = .{},
+    /// Opt-in progressive tool exposure: only direct tools plus the discovery
+    /// meta-tool are sent to the provider; deferred tools are activated on
+    /// demand. Disabled by default (all tools are sent every call).
+    tool_exposure: ToolExposure = .{},
 };
 
 /// Why an agent run stopped.
@@ -184,6 +196,9 @@ pub const AgentRunResult = struct {
     stop_reason: AgentStopReason = .completed,
     /// Tool calls that were performed, in order.
     tool_invocations: []AgentToolInvocation = &.{},
+    /// Number of context compaction actions applied during the run
+    /// (truncated tool results and/or trimmed histories).
+    compactions: u32 = 0,
 
     pub fn deinit(self: *AgentRunResult, allocator: std.mem.Allocator) void {
         for (self.tool_invocations) |*invocation| invocation.deinit(allocator);
@@ -266,6 +281,16 @@ pub const AgentRuntime = struct {
             try history.append(self.allocator, message);
         }
 
+        var exposure: ?tool_exposure_mod.ExposureState = null;
+        defer if (exposure) |*state| state.deinit();
+        if (self.config.tool_exposure.enabled) {
+            if (request.tools) |tools| {
+                if (tools.len > 0) {
+                    exposure = try tool_exposure_mod.ExposureState.init(self.allocator, tools, self.config.tool_exposure);
+                }
+            }
+        }
+
         while (true) {
             if (self.config.budget.exhausted()) {
                 result.stop_reason = .budget_exhausted;
@@ -283,6 +308,7 @@ pub const AgentRuntime = struct {
                 &owned_calls,
                 &invocations,
                 &result,
+                if (exposure) |*state| state else null,
             );
 
             if (outcome == .done) break;
@@ -301,12 +327,14 @@ pub const AgentRuntime = struct {
         owned_calls: *std.ArrayListUnmanaged([]llm.ToolCall),
         invocations: *std.ArrayListUnmanaged(AgentToolInvocation),
         result: *AgentRunResult,
+        exposure: ?*tool_exposure_mod.ExposureState,
     ) AgentRunError!StepOutcome {
         var stream_bridge = StreamBridge{ .callbacks = self.config.callbacks };
+        const tools_for_call: ?[]const llm.ToolSchema = if (exposure) |state| state.tools() else request.tools;
         var response = self.callProvider(.{
             .model = request.model,
             .messages = history.items,
-            .tools = request.tools,
+            .tools = tools_for_call,
             .temperature = request.temperature,
             .max_tokens = request.max_tokens,
             .stream = self.config.stream,
@@ -326,13 +354,12 @@ pub const AgentRuntime = struct {
         // The context window tracks the prompt size: one estimate of the
         // full history per iteration, so the product layer sees the growth
         // of the conversation, not just the completions.
-        var history_tokens: u32 = 0;
-        for (history.items) |message| {
-            const len: u32 = if (message.content) |content| @intCast(content.len) else 0;
-            history_tokens += @max(1, (len + 3) / 4);
-        }
-        self.config.context_window.used_tokens = history_tokens;
+        self.config.context_window.used_tokens = ContextCompaction.estimateTokens(history.items);
         if (self.config.context_window.needsCompression()) {
+            if (self.config.compaction.compactHistory(history, self.config.context_window.max_tokens)) {
+                result.compactions += 1;
+                self.config.context_window.used_tokens = ContextCompaction.estimateTokens(history.items);
+            }
             self.config.callbacks.compress();
         }
 
@@ -351,38 +378,88 @@ pub const AgentRuntime = struct {
         for (calls) |call| {
             self.config.callbacks.toolProgress(call.name, true);
 
-            const executor = self.tool_executor orelse {
-                self.config.callbacks.toolProgress(call.name, false);
-                result.stop_reason = .tool_failed;
-                return error.ToolExecutorMissing;
-            };
+            const search_state: ?*tool_exposure_mod.ExposureState = if (exposure) |state| blk: {
+                if (state.isSearchCall(call.name)) break :blk state;
+                break :blk null;
+            } else null;
 
-            const arguments = try self.allocator.dupe(u8, call.arguments);
-            try owned_strings.append(self.allocator, arguments);
-
-            const output = executor.execute(call.name, arguments) catch {
-                self.config.callbacks.toolProgress(call.name, false);
-                result.stop_reason = .tool_failed;
-                return error.ToolExecutionFailed;
-            };
-
-            const output_copy = try self.allocator.dupe(u8, output);
-            try owned_strings.append(self.allocator, output_copy);
+            var raw_output: []u8 = undefined;
+            var invocation_output: []const u8 = undefined;
+            if (search_state) |state| {
+                raw_output = state.handleSearch(self.allocator, call.arguments) catch |err| {
+                    self.config.callbacks.toolProgress(call.name, false);
+                    return err;
+                };
+                invocation_output = raw_output;
+            } else {
+                const executor = self.tool_executor orelse {
+                    self.config.callbacks.toolProgress(call.name, false);
+                    result.stop_reason = .tool_failed;
+                    return error.ToolExecutorMissing;
+                };
+                const output = executor.execute(call.name, call.arguments) catch {
+                    self.config.callbacks.toolProgress(call.name, false);
+                    result.stop_reason = .tool_failed;
+                    return error.ToolExecutionFailed;
+                };
+                raw_output = self.allocator.dupe(u8, output) catch |err| {
+                    self.config.callbacks.toolProgress(call.name, false);
+                    return err;
+                };
+                invocation_output = output;
+            }
             self.config.callbacks.toolProgress(call.name, false);
 
+            // Large tool results are truncated in the model-visible history;
+            // the full result stays available in `tool_invocations`.
+            var history_content: []const u8 = raw_output;
+            var truncated_output: ?[]u8 = null;
+            if (self.config.compaction.enabled and self.config.compaction.max_tool_result_bytes > 0 and
+                search_state == null and !self.config.compaction.protects(call.name))
+            {
+                truncated_output = ContextCompaction.truncateText(
+                    self.allocator,
+                    raw_output,
+                    self.config.compaction.max_tool_result_bytes,
+                    self.config.compaction.truncation_marker,
+                ) catch |err| {
+                    self.allocator.free(raw_output);
+                    return err;
+                };
+                if (truncated_output) |truncated| {
+                    history_content = truncated;
+                    result.compactions += 1;
+                    self.allocator.free(raw_output);
+                }
+            }
+            if (truncated_output) |truncated| {
+                owned_strings.append(self.allocator, truncated) catch |err| {
+                    self.allocator.free(truncated);
+                    return err;
+                };
+            } else {
+                owned_strings.append(self.allocator, raw_output) catch |err| {
+                    self.allocator.free(raw_output);
+                    return err;
+                };
+            }
+
             const call_id = try self.allocator.dupe(u8, call.id);
-            try owned_strings.append(self.allocator, call_id);
+            owned_strings.append(self.allocator, call_id) catch |err| {
+                self.allocator.free(call_id);
+                return err;
+            };
 
             try history.append(self.allocator, .{
                 .role = .tool,
-                .content = output_copy,
+                .content = history_content,
                 .tool_call_id = call_id,
             });
 
             try invocations.append(self.allocator, .{
                 .tool_name = try self.allocator.dupe(u8, call.name),
                 .arguments = try self.allocator.dupe(u8, call.arguments),
-                .result_json = try self.allocator.dupe(u8, output),
+                .result_json = try self.allocator.dupe(u8, invocation_output),
             });
         }
 
@@ -489,14 +566,31 @@ const MockProvider = struct {
     index: usize = 0,
     fail: bool = false,
     seen_messages: usize = 0,
+    max_seen_messages: usize = 0,
     seen_stream: bool = false,
+    call_count: usize = 0,
+    tool_counts: [16]usize = [_]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    last_tool_message_len: usize = 0,
+    saw_system_first: bool = false,
 
     fn complete(ptr: *anyopaque, request: llm.CompletionRequest) llm.ProviderError!llm.CompletionResponse {
         const self: *MockProvider = @ptrCast(@alignCast(ptr));
         if (self.fail) return error.ProviderFailure;
 
         self.seen_messages = request.messages.len;
+        if (self.seen_messages > self.max_seen_messages) self.max_seen_messages = self.seen_messages;
         self.seen_stream = request.stream;
+        if (self.call_count < self.tool_counts.len) {
+            self.tool_counts[self.call_count] = if (request.tools) |tools| tools.len else 0;
+        }
+        self.call_count += 1;
+        if (request.messages.len > 0) {
+            const last = request.messages[request.messages.len - 1];
+            if (last.role == .tool) {
+                self.last_tool_message_len = if (last.content) |content| content.len else 0;
+            }
+            self.saw_system_first = request.messages[0].role == .system;
+        }
         const scripted = self.responses[@min(self.index, self.responses.len - 1)];
         self.index += 1;
 
@@ -775,4 +869,143 @@ test "agent runtime streams provider deltas through callbacks when configured" {
     try std.testing.expectEqualStrings("streamed answer", spy.buffer.written());
     try std.testing.expectEqual(@as(usize, 1), spy.done_calls);
     try std.testing.expect(provider.seen_stream);
+}
+
+test "agent runtime truncates oversized tool results for history but keeps the full invocation" {
+    const calls = [_]llm.ToolCall{.{ .id = "c1", .name = "echo", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "done" },
+        },
+    };
+    const payload = "{\"payload\":\"0123456789012345678901234567890123456789012345678901234567890123456789\"}";
+    var tool = MockTool{ .result = payload };
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{
+        .compaction = .{ .enabled = true, .max_tool_result_bytes = 24 },
+    });
+    runtime.setToolExecutor(tool.asExecutor());
+
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "use a tool" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("done", result.content.?);
+    try std.testing.expectEqual(@as(u32, 1), result.compactions);
+    try std.testing.expectEqual(@as(usize, 1), result.tool_invocations.len);
+    try std.testing.expectEqualStrings(payload, result.tool_invocations[0].result_json);
+    try std.testing.expectEqual(@as(usize, 24 + "\n...[truncated]".len), provider.last_tool_message_len);
+}
+
+test "agent runtime keeps protected tool results intact" {
+    const calls = [_]llm.ToolCall{.{ .id = "c1", .name = "read_file", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "done" },
+        },
+    };
+    const payload = "01234567890123456789012345678901234567890123456789";
+    var tool = MockTool{ .result = payload };
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{
+        .compaction = .{
+            .enabled = true,
+            .max_tool_result_bytes = 8,
+            .protected_tools = &.{"read_file"},
+        },
+    });
+    runtime.setToolExecutor(tool.asExecutor());
+
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "read a file" }},
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("done", result.content.?);
+    try std.testing.expectEqual(@as(u32, 0), result.compactions);
+    try std.testing.expectEqual(payload.len, provider.last_tool_message_len);
+    try std.testing.expectEqualStrings(payload, result.tool_invocations[0].result_json);
+}
+
+test "agent runtime compacts history when compaction is enabled" {
+    const calls = [_]llm.ToolCall{.{ .id = "c1", .name = "echo", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{
+            .{ .tool_calls = &calls },
+            .{ .tool_calls = &calls },
+            .{ .tool_calls = &calls },
+            .{ .tool_calls = &calls },
+            .{ .tool_calls = &calls },
+            .{ .content = "done" },
+        },
+    };
+    var tool = MockTool{};
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{
+        .context_window = .{ .max_tokens = 16, .compression_threshold = 0.5 },
+        .compaction = .{ .enabled = true, .keep_recent_messages = 2, .target_ratio = 0.5 },
+    });
+    runtime.setToolExecutor(tool.asExecutor());
+
+    const messages = [_]Message{
+        .{ .role = .system, .content = "sys" },
+        .{ .role = .user, .content = "start 0123456789012345678901234567890123456789" },
+    };
+    var result = try runtime.run(.{ .model = "test-model", .messages = messages[0..] });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("done", result.content.?);
+    try std.testing.expectEqual(@as(u32, 5), result.compactions);
+    // Without compaction the golden transcript would reach 12 messages.
+    try std.testing.expectEqual(@as(usize, 5), provider.max_seen_messages);
+    try std.testing.expect(provider.saw_system_first);
+    try std.testing.expect(runtime.config.context_window.used_tokens <= 8);
+}
+
+const exposure_tools = [_]llm.ToolSchema{
+    .{ .name = "direct.one", .description = "always exposed", .parameters_schema = "{}" },
+    .{ .name = "weather.get", .description = "Current weather for a city", .parameters_schema = "{}" },
+    .{ .name = "shell.exec", .description = "Run a shell command", .parameters_schema = "{}" },
+};
+
+test "agent runtime exposes only direct tools and activates searched tools" {
+    const search_calls = [_]llm.ToolCall{.{ .id = "s1", .name = "tool_search", .arguments = "{\"query\":\"weather\"}" }};
+    const weather_calls = [_]llm.ToolCall{.{ .id = "w1", .name = "weather.get", .arguments = "{}" }};
+    var provider = MockProvider{
+        .allocator = std.testing.allocator,
+        .responses = &.{
+            .{ .tool_calls = &search_calls },
+            .{ .tool_calls = &weather_calls },
+            .{ .content = "done" },
+        },
+    };
+    var tool = MockTool{ .result = "{\"temp\":22}" };
+    var runtime = AgentRuntime.init(std.testing.allocator, provider.asProvider(), .{
+        .tool_exposure = .{ .enabled = true, .direct = &.{"direct.one"} },
+    });
+    runtime.setToolExecutor(tool.asExecutor());
+
+    var result = try runtime.run(.{
+        .model = "test-model",
+        .messages = &.{.{ .role = .user, .content = "weather?" }},
+        .tools = &exposure_tools,
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("done", result.content.?);
+    // First call: direct.one + tool_search; later calls add weather.get.
+    try std.testing.expectEqual(@as(usize, 2), provider.tool_counts[0]);
+    try std.testing.expectEqual(@as(usize, 3), provider.tool_counts[1]);
+    try std.testing.expectEqual(@as(usize, 3), provider.tool_counts[2]);
+    // tool_search was handled by the runtime, so only weather.get reached the executor.
+    try std.testing.expectEqual(@as(usize, 1), tool.calls);
+    try std.testing.expectEqual(@as(usize, 2), result.tool_invocations.len);
+    try std.testing.expectEqualStrings("tool_search", result.tool_invocations[0].tool_name);
+    try std.testing.expect(std.mem.indexOf(u8, result.tool_invocations[0].result_json, "weather.get") != null);
+    try std.testing.expectEqualStrings("weather.get", result.tool_invocations[1].tool_name);
 }

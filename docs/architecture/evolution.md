@@ -1,7 +1,9 @@
 # Evolution Module
 
 Self-evolution subsystem — records agent experiences, extracts insights from them
-and closes the loop with a bounded, evaluation-gated improvement cycle.
+and closes the loop with a bounded, evaluation-gated improvement cycle. The
+improvement side also ships a durable JSONL ledger, a deterministic two-stage
+promotion gate and a content-addressed change registry with guarded rollback.
 
 ## Module Layout
 
@@ -10,7 +12,10 @@ src/evolution/
 ├── root.zig        # Module exports
 ├── experience.zig  # Experience, ExperienceOutcome, NativeExperienceStore
 ├── learner.zig     # Insight, SimpleLearner, Learner vtable
-└── improvement.zig # SelfImprovementLoop (RSI)
+├── improvement.zig # SelfImprovementLoop (RSI), HistoricalRateEvaluator
+├── gate.zig        # TwoStageGate / PromotionPolicy (deterministic promotion gate)
+├── ledger.zig      # Ledger: append-only JSONL improvement journal + recovery
+└── versioning.zig  # ChangeRegistry: content-addressed versions + rollback
 ```
 
 ## API Reference
@@ -117,7 +122,7 @@ var loop = zaibase.evolution.SelfImprovementLoop.init(
     allocator,
     learner.asLearner(),
     .{ .ptr = @ptrCast(&evaluator), .vtable = &.{ .evaluate = MyEvaluator.evaluate } },
-    .{ .max_rounds = 3, .min_score = 0.5, .target_accepted = 1 },
+    .{ .max_rounds = 3, .min_score = 0.5, .target_accepted = 1, .policy_version = "rate_v1" },
 );
 
 var report = try loop.run();
@@ -143,17 +148,160 @@ pub const ImprovementProposal = struct {
 };
 ```
 
+### EvaluationOutcome
+
+```zig
+pub const EvaluationOutcome = struct {
+    accepted: bool = false,
+    score: f64 = 0.0,
+    reason: []const u8 = "",
+    sample_count: usize = 0, // evidence samples inspected (0 = unreported)
+};
+```
+
 ### Built-in evaluator
 
 `HistoricalRateEvaluator` judges a proposal by the historical success rate of
 the action it targets. "continue using" is accepted when the action performs
 well, "review or replace" when it performs badly — the evaluator verifies that
-the evidence still supports the suggestion.
+the evidence still supports the suggestion. `min_samples` (default 1) requires
+a minimum number of matching experiences before any verdict; the reported
+`sample_count` is the number of matching samples inspected and
+`min_samples = 0` behaves like the original no-threshold check.
 
 ```zig
-var evaluator = HistoricalRateEvaluator.init(&store);
+var evaluator = zaibase.evolution.HistoricalRateEvaluator.init(&store);
+evaluator.min_samples = 3;
 var loop = SelfImprovementLoop.init(allocator, learner.asLearner(), evaluator.asEvaluator(), .{});
 ```
+
+### Durable improvement ledger & recovery
+
+`evolution.Ledger` (also exported as `ImprovementLedger`) appends one JSON
+object per line to a file: `run.started`, `proposal.evaluated`,
+`run.completed` and `run.paused`. Attach it to the loop and give the run an
+id/timestamp:
+
+```zig
+var journal = zaibase.evolution.Ledger.init(allocator, io, ".zaibase/improvement.jsonl");
+var loop = SelfImprovementLoop.init(allocator, learner.asLearner(), evaluator.asEvaluator(), .{});
+loop.ledger = &journal;
+loop.run_id = "run-2026-12-29";
+loop.ts_unix_ms = 1767000000000;
+
+var report = try loop.run();
+defer report.deinit(allocator);
+// report.ledger_dropped counts best-effort ledger appends that failed.
+```
+
+Ledger writes from the loop are observer-style: a storage failure never aborts
+an improvement run, it only increments `ImprovementReport.ledger_dropped`.
+Direct `Ledger.append` returns `error{StorageFailure, InvalidEntry}` (plus
+`OutOfMemory`) for callers that want strict handling. `append` performs a
+stateless positional write at the current end of file without locking, so
+callers must serialize concurrent writers (use one ledger per writer or a
+shared single-writer owner).
+
+`Ledger.loadAll(allocator)` reloads all entries in order (a missing file yields
+an empty slice; malformed lines return `error.InvalidEntry`; files over the
+16 MiB limit return `error.StorageFailure`).
+`Ledger.recover(allocator, options)` scans the journal and appends one
+`run.paused` marker (default reason `"interrupted"`) for every run that has a
+`run.started` entry but no terminal `run.completed` / `run.paused` entry:
+
+```zig
+var report = try journal.recover(allocator, .{ .reason = "restart" });
+defer report.deinit(allocator);
+// report.scanned_runs, report.paused_runs[i].{run_id, proposals, rounds, ...}
+```
+
+Recovery is reconcile-only: it never re-runs a learner or evaluator, and
+calling it again is idempotent because the paused marker makes the run terminal.
+If a storage failure interrupts recovery after some markers were appended, those
+markers remain; the next `recover` call completes the remaining runs without
+duplicating markers.
+
+### Two-stage promotion gate
+
+`evolution.TwoStageGate` implements the deterministic rules of JiuwenSwarm's
+RSI `continuous_two_stage_v2` policy. Callers supply frozen-baseline and
+candidate scores; no model calls or I/O happen in the gate.
+
+```zig
+const gate = zaibase.evolution.TwoStageGate.init(.{
+    .min_improvement = 0.05,           // default (must be exceeded per target)
+    .non_target_max_regression = 0.05, // default per non-target case
+    .min_evidence = 1,                 // optional evidence threshold
+});
+const decision = gate.evaluate(.{
+    .target_cases = &.{.{ .baseline = 0.5, .candidate = 0.75 }},
+    .full_target_cases = &.{.{ .baseline = 0.5, .candidate = 0.75 }},
+    .full_non_target_cases = &.{.{ .baseline = 0.75, .candidate = 0.703125 }},
+    .evidence_count = 2,
+    .evidence_passed = true,
+});
+// decision.accepted, decision.stage (.target_gate / .full_evaluation /
+// .evidence / .passed), decision.reason, decision.score, decision.baseline_score,
+// decision.mean_delta, decision.worst_target_delta,
+// decision.worst_non_target_regression, decision.policy_version
+```
+
+The stages, in order:
+
+1. **Target gate** — `target_cases` must be non-empty, every score finite, and
+   every candidate - baseline delta must be strictly greater than
+   `min_improvement`.
+2. **Independent full evaluation** — `full_target_cases` must be non-empty,
+   every full target must still improve (`delta > 0`), every non-target
+   regression (`baseline - candidate`) must be at most
+   `non_target_max_regression`, and the mean candidate score across all full
+   cases must be strictly greater than the mean baseline score.
+3. **Evidence** — `evidence_passed` must be true and `evidence_count` must be
+   at least `min_evidence`.
+
+The gate returns static reason strings and the policy version so a custom
+`ImprovementEvaluator` can delegate to it. `outcomeFromGate(decision)` converts
+a `Decision` into an `EvaluationOutcome`, and `ImprovementConfig.policy_version`
+records the policy in the ledger's `run.started` entry.
+
+### Content-addressed change versions & rollback
+
+`evolution.ChangeRegistry` (also exported as `ChangeRegistry`) stores immutable
+change versions identified by the SHA-256 of `target + 0x00 + change`
+(`id = "v-" + first 16 hex chars`). The active pointer and all versions live in
+one JSON document written atomically (temp file + rename).
+
+```zig
+var registry = try zaibase.evolution.ChangeRegistry.init(allocator, io, ".zaibase/changes.json");
+defer registry.deinit();
+
+const outcome = try registry.register(.{
+    .target = "tool.search",
+    .change = "use fewer results",
+    .source = "insight-1",
+    .created_at_unix_ms = 1767000000000,
+});
+try registry.activate(outcome.id, 1767000001000);
+
+// Rollback is refused while improvement runs are active.
+try registry.rollback(previous_id, .{ .active_runs = 0 }, 1767000002000);
+```
+
+- `register` is idempotent for identical target + change; a new version defaults
+  its `parent_id` to the active version unless one is supplied. If two
+  distinct payloads ever share the 16-hex id prefix, `register` returns
+  `error.VersionCollision`.
+- When switching to a different version, `activate` and `rollback` recompute
+  the content hash and return `error.VersionCorrupted` if the stored payload no
+  longer matches; `rollback` returns `error.ActiveRunConflict` when
+  `guard.active_runs > 0`. Rolling back to the already-active version is a
+  no-op that returns before the guard and hash checks (matching upstream).
+  Unknown ids return `error.VersionNotFound`.
+- If persisting the new active pointer fails, the in-memory active pointer is
+  restored to the previous version and `error.StorageFailure` is returned.
+- The registry only records version metadata, ids, hashes and provenance. It
+  never rewrites prompts, tools, code or configs — applying a change stays in
+  the product layer, e.g. from `SelfImprovementLoop.on_accepted`.
 
 ### Safety properties
 
@@ -161,12 +309,42 @@ The loop is deliberately unable to change the system on its own:
 
 1. **Bounded** — `max_rounds` and `max_proposals_per_round` cap the work.
 2. **Gated** — a proposal is only accepted when the injected evaluator returns
-   `accepted = true` *and* a score of at least `min_score`.
+   `accepted = true` *and* a score of at least `min_score`; the two-stage gate
+   makes the accepted evaluation deterministic and regression-aware.
 3. **Data, not code** — the framework never rewrites code or configuration.
 4. **Explicit application** — the product applies an accepted proposal through
-   the optional `on_accepted` callback; the framework only reports it.
+   the optional `on_accepted` callback; the framework only reports it and, when
+   used, versions the proposal in the registry.
 5. **Observable** — every round and the final result are published on the
    runtime event bus (`evolution.improvement.round`,
-   `evolution.improvement.completed`).
+   `evolution.improvement.completed`); the optional ledger keeps an append-only
+   on-disk record and recovery only marks interrupted runs paused.
 
 Runnable example: `examples/improvement_demo.zig`.
+
+## Relation to JiuwenSwarm RSI
+
+The ledger, two-stage gate and version registry borrow mechanisms (not code)
+from [JiuwenSwarm](https://github.com/openJiuwen-ai/jiuwenswarm) RSI
+(Apache-2.0). Upstream references:
+
+- `jiuwenswarm/agents/harness/common/rsi/`: `task_store.py`, `recovery.py`,
+  `event_journal.py`, `projector.py`, `worker.py`, `materializer.py`,
+  `harness_activation.py` (persisted task lifecycle, event journal/projection,
+  restart reconciliation, content-addressed harness versions and rollback).
+- `docs/zh/Harness.md`: `continuous_two_stage_v2` promotion policy
+  (two-stage score gate, per-target gain threshold, non-target regression
+  budget, strictly increasing mean, evidence checks, retained policy).
+
+Differences in zaibase:
+
+- The ledger is a flat append-only JSONL journal without a task queue, worker,
+  tree projection or UI push channel; recovery only appends `run.paused`
+  markers and never re-enqueues or restarts work.
+- The gate is a pure deterministic helper over caller-supplied scores; it does
+  not run evaluations or call models.
+- The registry keeps version metadata and content hashes only; it does not
+  hot-load agent packages or broadcast activation to live agents.
+- Upstream's actual search/optimizer engine lives in the separate `openjiuwen`
+  dependency and was not inspected, so this module borrows the orchestration
+  and evaluation rules visible in JiuwenSwarm, not the search algorithm.
