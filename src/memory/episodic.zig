@@ -113,3 +113,64 @@ test "basic crud" {
     try mem.forget("m1");
     try std.testing.expectEqual(@as(usize, 0), mem.count());
 }
+
+fn freeRecall(allocator: std.mem.Allocator, entries: []store_mod.MemoryEntry) void {
+    for (entries) |*entry| entry.deinit(allocator);
+    allocator.free(entries);
+}
+
+test "episodic memory evicts oldest entry at capacity" {
+    var mem = EpisodicMemory.init(std.testing.allocator, 2);
+    defer mem.deinit();
+    var store = mem.asMemoryStore();
+
+    try store.store(.{ .id = "m1", .key = "k", .value = "one", .ts_unix_ms = 1 });
+    try store.store(.{ .id = "m2", .key = "k", .value = "two", .ts_unix_ms = 2 });
+    try store.store(.{ .id = "m3", .key = "k", .value = "three", .ts_unix_ms = 3 });
+    try std.testing.expectEqual(@as(usize, 2), store.count());
+    try std.testing.expectError(error.EntryNotFound, store.forget("m1"));
+
+    const hits = try store.recall(std.testing.allocator, .{});
+    defer freeRecall(std.testing.allocator, hits);
+    try std.testing.expectEqual(@as(usize, 2), hits.len);
+    try std.testing.expectEqualStrings("m3", hits[0].id);
+    try std.testing.expectEqualStrings("m2", hits[1].id);
+}
+
+test "episodic memory filters and orders recall results" {
+    var mem = EpisodicMemory.init(std.testing.allocator, 8);
+    defer mem.deinit();
+    const entries = [_]store_mod.MemoryEntry{
+        .{ .id = "m1", .key = "decision.retry", .value = "{\"strategy\":\"backoff\"}", .tags = &.{"retry"}, .ts_unix_ms = 1000 },
+        .{ .id = "m2", .key = "note", .value = "retry budget is three", .tags = &.{ "retry", "budget" }, .ts_unix_ms = 2000 },
+        .{ .id = "m3", .key = "decision.retry", .value = "{\"strategy\":\"fail\"}", .tags = &.{"http"}, .ts_unix_ms = 3000 },
+    };
+    for (entries) |entry| try mem.store(entry);
+
+    const limited = try mem.recall(std.testing.allocator, .{ .key = "decision.retry", .limit = 1 });
+    defer freeRecall(std.testing.allocator, limited);
+    try std.testing.expectEqual(@as(usize, 1), limited.len);
+    try std.testing.expectEqualStrings("m3", limited[0].id);
+
+    const searched = try mem.recall(std.testing.allocator, .{ .search = "budget" });
+    defer freeRecall(std.testing.allocator, searched);
+    try std.testing.expectEqual(@as(usize, 1), searched.len);
+    try std.testing.expectEqualStrings("m2", searched[0].id);
+
+    const tagged = try mem.recall(std.testing.allocator, .{ .tag = "retry", .since_ms = 1500 });
+    defer freeRecall(std.testing.allocator, tagged);
+    try std.testing.expectEqual(@as(usize, 1), tagged.len);
+    try std.testing.expectEqualStrings("m2", tagged[0].id);
+}
+
+test "episodic memory rejects duplicates and clears entries" {
+    var mem = EpisodicMemory.init(std.testing.allocator, 4);
+    defer mem.deinit();
+    try mem.store(.{ .id = "m1", .key = "k", .value = "v" });
+    try std.testing.expectError(error.EntryAlreadyExists, mem.store(.{ .id = "m1", .key = "k", .value = "other" }));
+    try std.testing.expectError(error.EntryNotFound, mem.forget("missing"));
+    mem.clear();
+    try std.testing.expectEqual(@as(usize, 0), mem.count());
+    try mem.store(.{ .id = "m1", .key = "k", .value = "v2" });
+    try std.testing.expectEqual(@as(usize, 1), mem.count());
+}

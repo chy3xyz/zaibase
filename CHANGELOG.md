@@ -6,6 +6,8 @@ All notable changes to zaibase are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 ### Added
 
 - MIT license, contribution/security guidelines and this changelog.
@@ -20,8 +22,6 @@ All notable changes to zaibase are documented here. The format follows
 - File-backed `memory.FileMemoryStore` (JSONL persistence for `MemoryStore`,
   atomic rewrite, capacity eviction, `error.InvalidEntry` /
   `MemoryStore.StoreError.StorageFailure`).
-- Release workflow on `v*` tags: format/test/bench gates, ReleaseSmall
-  `zaibase` binary archive, `SHA256SUMS` and `gh release create`.
 - `agentkit.ContextCompaction` (opt-in): truncates oversized tool results in
   the model-visible history (protected tools exempt, full result kept in
   `tool_invocations`) and drops the oldest non-system messages when the
@@ -58,6 +58,31 @@ All notable changes to zaibase are documented here. The format follows
   change versions persisted atomically, active-pointer switching with
   hash verification, old-pointer restoration on write failure, and rollback
   refused while improvement runs are active.
+- Architecture references for every remaining top-level module: `core.md`,
+  `contracts.md`, `config.md`, `effects.md`, `observability.md`,
+  `runtime.md`, `app.md` and `servicekit.md`.
+- Expanded unit tests for memory (`EpisodicMemory` eviction/filtering/clear,
+  `FileMemoryStore` nested directories and malformed field rejection),
+  contracts (envelope validity/meta defaults, empty capability manifest) and
+  servicekit (reverse-order stop, start-failure short-circuit, health
+  aggregation).
+
+### Changed
+
+- CI and Release workflows now install Zig 0.17.1 through the local
+  `.github/actions/setup-zig` composite action, which downloads the official
+  tarball for the runner platform and verifies its SHA-256 (replacing
+  `mlugg/setup-zig@v1`, which could not resolve 0.17.x archives).
+- Release workflow on `v*` tags validates that the tag, `build.zig.zon` and
+  `PACKAGE_VERSION` agree, reruns format/build/test/bench and creates a GitHub
+  Release with generated notes and automatic source archives.
+- Test counts updated: 401 unit tests + 4 integration tests.
+
+### Removed
+
+- Placeholder `zaibase` executable (`src/main.zig`), its `zig build run` step
+  and ReleaseSmall binary packaging from the release workflow; zaibase is a
+  library and releases ship source archives.
 
 ### Fixed
 

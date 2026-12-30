@@ -1,0 +1,74 @@
+name: Setup Zig
+description: Install the pinned Zig toolchain from ziglang.org with SHA-256 verification
+
+inputs:
+  version:
+    description: Zig version to install
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download, verify and install Zig ${{ inputs.version }}
+      shell: bash
+      env:
+        ZIG_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64) platform="x86_64-linux" ;;
+          Linux-aarch64) platform="aarch64-linux" ;;
+          Darwin-x86_64) platform="x86_64-macos" ;;
+          Darwin-arm64) platform="aarch64-macos" ;;
+          *)
+            echo "unsupported runner platform: $(uname -s)-$(uname -m)" >&2
+            exit 1
+            ;;
+        esac
+        case "${ZIG_VERSION}-${platform}" in
+          0.17.1-x86_64-linux)
+            url="https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+            sha256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+            ;;
+          0.17.1-aarch64-linux)
+            url="https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz"
+            sha256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
+            ;;
+          0.17.1-x86_64-macos)
+            url="https://ziglang.org/download/0.17.1/zig-x86_64-macos-0.17.1.tar.xz"
+            sha256="9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7"
+            ;;
+          0.17.1-aarch64-macos)
+            url="https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz"
+            sha256="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+            ;;
+          *)
+            echo "no pinned tarball for Zig ${ZIG_VERSION} on ${platform}" >&2
+            exit 1
+            ;;
+        esac
+        install_dir="${RUNNER_TEMP:-/tmp}/zig-setup"
+        rm -rf "$install_dir"
+        mkdir -p "$install_dir"
+        curl -fsSL "$url" -o "$install_dir/zig.tar.xz"
+        python3 - "$install_dir/zig.tar.xz" "$sha256" <<'PY'
+        import hashlib
+        import sys
+
+        digest = hashlib.sha256()
+        with open(sys.argv[1], "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        if actual != sys.argv[2]:
+            raise SystemExit(f"Zig checksum mismatch: {actual} != {sys.argv[2]}")
+        PY
+        tar -xf "$install_dir/zig.tar.xz" -C "$install_dir"
+        zig_bin="$(find "$install_dir" -maxdepth 2 -type f -name zig | head -n 1)"
+        if [ -z "$zig_bin" ]; then
+          echo "zig binary not found after extraction" >&2
+          exit 1
+        fi
+        chmod +x "$zig_bin"
+        dirname "$zig_bin" >> "$GITHUB_PATH"
+        "$zig_bin" version

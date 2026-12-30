@@ -125,3 +125,40 @@ test "task acceptance defaults to accepted" {
     try std.testing.expectEqualStrings("task_01", accepted.task_id);
     try std.testing.expectEqualStrings("queued", accepted.state);
 }
+
+test "envelope validity requires result on success and error on failure" {
+    const ExampleResult = struct {
+        ok: bool,
+    };
+    const ExampleEnvelope = Envelope(ExampleResult);
+
+    const missing_result = ExampleEnvelope{ .ok = true };
+    try std.testing.expect(!missing_result.isValid());
+
+    const missing_error = ExampleEnvelope{ .ok = false };
+    try std.testing.expect(!missing_error.isValid());
+
+    const value = ExampleResult{ .ok = true };
+    const failure_with_result = ExampleEnvelope{
+        .ok = false,
+        .result = value,
+        .app_error = error_model.internal("failure cannot carry a result"),
+    };
+    try std.testing.expect(!failure_with_result.isValid());
+}
+
+test "envelope meta defaults are empty" {
+    const ExampleResult = struct {
+        ok: bool,
+    };
+    const ExampleEnvelope = Envelope(ExampleResult);
+    const value = ExampleResult{ .ok = true };
+    const envelope = ExampleEnvelope.success(value, .{});
+
+    try std.testing.expect(envelope.meta.request_id == null);
+    try std.testing.expect(envelope.meta.trace_id == null);
+    try std.testing.expect(envelope.meta.duration_ms == null);
+    try std.testing.expect(envelope.meta.task_id == null);
+    try std.testing.expect(envelope.meta.warnings_json == null);
+    try std.testing.expect(envelope.meta.version == null);
+}

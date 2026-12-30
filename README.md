@@ -44,6 +44,27 @@ is a scope difference, not a claim that one replaces the other.
 
 ## Recent Changes
 
+### 0.5.0 Release Hardening, Module Docs & Tests
+
+- **Pinned Zig toolchain in CI**: `.github/actions/setup-zig` downloads the
+  official Zig 0.17.1 tarball for the runner platform and verifies its
+  SHA-256 before putting `zig` on `PATH`; CI and Release no longer depend on
+  `mlugg/setup-zig@v1`, which failed to resolve 0.17.x archives.
+- **Cleaner release flow**: the placeholder `zaibase` executable
+  (`src/main.zig`), its `zig build run` step and ReleaseSmall binary
+  packaging were removed. Release tags must match `build.zig.zon` and
+  `PACKAGE_VERSION`; the workflow reruns format/build/test/bench and creates
+  a GitHub Release with generated notes and automatic source archives.
+- **Complete architecture docs**: eight new references cover `core`,
+  `contracts`, `config`, `effects`, `observability`, `runtime`, `app`
+  and `servicekit`, so all 13 top-level modules have a reference document.
+- **Denser tests**: added boundary tests for `EpisodicMemory` (eviction,
+  filtering, duplicate/clear handling), `FileMemoryStore` (nested parent
+  directories, clear persistence, malformed fields), `contracts` (envelope
+  validity/meta defaults, empty manifest) and `servicekit` (reverse-order
+  stop, start-failure short-circuit, health aggregation): 401 unit + 4
+  integration tests.
+
 ### RSI Durability, Promotion Gate & Change Versions
 
 - **Durable improvement ledger** (`evolution.Ledger` / `ImprovementLedger`):
@@ -109,8 +130,9 @@ is a scope difference, not a claim that one replaces the other.
   chunks through an unbuffered sink writer, so small SSE events are delivered
   immediately instead of at end of stream
 - **CI & release workflows**: CI runs format, build, tests and `zig build
-  bench` on Ubuntu and macOS; a `v*` tag triggers a release job that packages
-  the ReleaseSmall `zaibase` `linux-x86_64` binary with `SHA256SUMS`
+  bench` on Ubuntu and macOS; a `v*` tag triggers a release job that verifies
+  the tag, reruns the gates and creates a GitHub Release with generated notes
+  (source archives are attached automatically by GitHub)
 
 ### Swarm Concurrency & Teams
 
@@ -337,6 +359,14 @@ cancellation and snapshot resume; `examples/` holds all 16 runnable demos.
 - [Agent Kit Reference](docs/architecture/agentkit.md) — providers, streaming/retries, agent loop, tool executor bridge, swarm, RAG
 - [Tooling Reference](docs/architecture/tooling.md) — tools, runner, MCP, transports
 - [Workflow Reference](docs/architecture/workflow.md) — steps, failure isolation, checkpoint resume
+- [Core Reference](docs/architecture/core.md) — error model, validation, security helpers
+- [Contracts Reference](docs/architecture/contracts.md) — envelopes, task acceptance, capability manifests
+- [Config Reference](docs/architecture/config.md) — config store, defaults/loader, write pipeline
+- [Effects Reference](docs/architecture/effects.md) — file system, process, env, clock, HTTP/streaming
+- [Observability Reference](docs/architecture/observability.md) — observers, metrics, trace scope, request/step/method/summary traces
+- [Runtime Reference](docs/architecture/runtime.md) — AppContext, event bus, task runner, stream helpers
+- [App Reference](docs/architecture/app.md) — command types, registry, dispatcher
+- [Service Kit Reference](docs/architecture/servicekit.md) — service vtable, health reports, ServiceManager
 - [docs/README.md](docs/README.md) — Full document index
 - `examples/` — Runnable demo programs
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
@@ -350,13 +380,16 @@ zig build fmt      # check formatting of src/, examples/ and tests/
 zig build bench    # ReleaseSmall benchmark report + 512 KiB binary-size gate
 ```
 
-All 390 unit tests and 4 integration tests pass on Zig 0.17.1 (macOS); the CI
-matrix runs the same suite on Ubuntu and macOS. Integration tests live in
+All 401 unit tests and 4 integration tests pass on Zig 0.17.1 (macOS); CI runs
+the same suite on Ubuntu and macOS using a pinned official Zig 0.17.1 tarball
+with SHA-256 verification. Integration tests live in
 `tests/integration.zig` (loopback HTTP retry and incremental SSE, MCP stdio
 subprocess, file-checkpoint workflow resume) with a small loopback helper in
 `tests/support/loopback.zig`; `tests/bench.zig` is the benchmark/size-gate
-program. CI also runs `zig build bench`, and the `Release` workflow publishes
-the ReleaseSmall `linux-x86_64` `zaibase` binary with checksums on `v*` tags.
+program. CI also runs `zig build bench`, and the `Release` workflow verifies
+the tag against the package version and publishes a GitHub Release with
+generated notes on `v*` tags (no binary artifact is packaged; zaibase is a
+library).
 
 ## Project Structure
 

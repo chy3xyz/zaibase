@@ -464,3 +464,57 @@ test "file memory store rejects malformed lines" {
     defer store.deinit();
     try std.testing.expectEqual(@as(usize, 0), store.count());
 }
+
+test "file memory store creates parent directories and persists clear" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/nested/memory.jsonl",
+        .{tmp.sub_path[0..]},
+    );
+    defer std.testing.allocator.free(path);
+
+    {
+        var store = try FileMemoryStore.init(std.testing.allocator, std.testing.io, path);
+        defer store.deinit();
+        try store.store(.{ .id = "m1", .key = "decision.retry", .value = "retry budget", .tags = &.{"retry"}, .ts_unix_ms = 1000 });
+    }
+    {
+        var store = try FileMemoryStore.init(std.testing.allocator, std.testing.io, path);
+        defer store.deinit();
+        const hits = try store.recall(std.testing.allocator, .{ .search = "budget", .limit = 4 });
+        defer {
+            for (hits) |*entry| entry.deinit(std.testing.allocator);
+            std.testing.allocator.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        try std.testing.expectEqualStrings("decision.retry", hits[0].key);
+        store.clear();
+    }
+    {
+        var store = try FileMemoryStore.init(std.testing.allocator, std.testing.io, path);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(usize, 0), store.count());
+    }
+}
+
+test "file memory store rejects malformed entry fields" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bad_lines = [_][]const u8{
+        "{\"id\":\"m1\",\"key\":\"k\",\"tags\":[],\"ts_unix_ms\":1,\"ttl_ms\":0}\n",
+        "{\"id\":\"m1\",\"key\":\"k\",\"value\":\"v\",\"tags\":\"bad\",\"ts_unix_ms\":1,\"ttl_ms\":0}\n",
+        "{\"id\":\"m1\",\"key\":\"k\",\"value\":\"v\",\"tags\":[],\"ts_unix_ms\":1,\"ttl_ms\":-5}\n",
+    };
+    for (bad_lines, 0..) |line, index| {
+        const name = try std.fmt.allocPrint(std.testing.allocator, "bad_{d}.jsonl", .{index});
+        defer std.testing.allocator.free(name);
+        const path = try tempPath(&tmp, name);
+        defer std.testing.allocator.free(path);
+        var file = try std.Io.Dir.cwd().createFile(std.testing.io, path, .{ .truncate = true });
+        try file.writeStreamingAll(std.testing.io, line);
+        file.close(std.testing.io);
+        try std.testing.expectError(error.InvalidEntry, FileMemoryStore.init(std.testing.allocator, std.testing.io, path));
+    }
+}

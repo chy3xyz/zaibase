@@ -202,3 +202,119 @@ test "ServiceManager findByName missing returns null" {
 
     try std.testing.expect(mgr.findByName("missing") == null);
 }
+
+const ProbeStopLog = struct {
+    names: [4][]const u8 = undefined,
+    len: usize = 0,
+
+    fn append(self: *ProbeStopLog, name: []const u8) void {
+        if (self.len < self.names.len) {
+            self.names[self.len] = name;
+            self.len += 1;
+        }
+    }
+};
+
+const ProbeService = struct {
+    const State = struct {
+        name: []const u8,
+        start_count: usize = 0,
+        stop_count: usize = 0,
+        fail_start: bool = false,
+        status: health_mod.ServiceHealth = .healthy,
+        stop_log: ?*ProbeStopLog = null,
+    };
+
+    const vtable = service_mod.Service.VTable{
+        .name = nameErased,
+        .start = startErased,
+        .stop = stopErased,
+        .health = healthErased,
+    };
+
+    pub fn service(state: *State) service_mod.Service {
+        return .{ .ptr = @ptrCast(state), .vtable = &vtable };
+    }
+
+    pub fn nameErased(ptr: *anyopaque) []const u8 {
+        const state: *State = @ptrCast(@alignCast(ptr));
+        return state.name;
+    }
+
+    pub fn startErased(ptr: *anyopaque) service_mod.Service.StartError!void {
+        const state: *State = @ptrCast(@alignCast(ptr));
+        if (state.fail_start) return error.StartFailed;
+        state.start_count += 1;
+    }
+
+    pub fn stopErased(ptr: *anyopaque) void {
+        const state: *State = @ptrCast(@alignCast(ptr));
+        state.stop_count += 1;
+        if (state.stop_log) |log| log.append(state.name);
+    }
+
+    pub fn healthErased(ptr: *anyopaque) health_mod.HealthReport {
+        const state: *State = @ptrCast(@alignCast(ptr));
+        return .{
+            .service_name = state.name,
+            .status = state.status,
+            .message = "probe",
+        };
+    }
+};
+
+test "ServiceManager stops services in reverse registration order" {
+    var mgr = ServiceManager.init(std.testing.allocator);
+    defer mgr.deinit();
+
+    var stop_log = ProbeStopLog{};
+    var first = ProbeService.State{ .name = "first", .stop_log = &stop_log };
+    var second = ProbeService.State{ .name = "second", .stop_log = &stop_log };
+
+    try mgr.register(ProbeService.service(&first));
+    try mgr.register(ProbeService.service(&second));
+    try mgr.startAll();
+    try std.testing.expectEqual(@as(usize, 1), first.start_count);
+    try std.testing.expectEqual(@as(usize, 1), second.start_count);
+
+    mgr.stopAll();
+    try std.testing.expectEqual(@as(usize, 1), first.stop_count);
+    try std.testing.expectEqual(@as(usize, 1), second.stop_count);
+    try std.testing.expectEqual(@as(usize, 2), stop_log.len);
+    try std.testing.expectEqualStrings("second", stop_log.names[0]);
+    try std.testing.expectEqualStrings("first", stop_log.names[1]);
+}
+
+test "ServiceManager stops starting after a start failure" {
+    var mgr = ServiceManager.init(std.testing.allocator);
+    defer mgr.deinit();
+
+    var first = ProbeService.State{ .name = "first" };
+    var second = ProbeService.State{ .name = "second", .fail_start = true };
+    var third = ProbeService.State{ .name = "third" };
+
+    try mgr.register(ProbeService.service(&first));
+    try mgr.register(ProbeService.service(&second));
+    try mgr.register(ProbeService.service(&third));
+
+    try std.testing.expectError(error.StartFailed, mgr.startAll());
+    try std.testing.expect(!mgr.started);
+    try std.testing.expectEqual(@as(usize, 1), first.start_count);
+    try std.testing.expectEqual(@as(usize, 0), second.start_count);
+    try std.testing.expectEqual(@as(usize, 0), third.start_count);
+}
+
+test "ServiceManager health aggregates worst status" {
+    var mgr = ServiceManager.init(std.testing.allocator);
+    defer mgr.deinit();
+
+    var healthy = ProbeService.State{ .name = "healthy", .status = .healthy };
+    var degraded = ProbeService.State{ .name = "degraded", .status = .degraded };
+
+    try mgr.register(ProbeService.service(&healthy));
+    try mgr.register(ProbeService.service(&degraded));
+
+    const report = mgr.health();
+    try std.testing.expectEqualStrings("degraded", report.overall.asText());
+    try std.testing.expect(!report.allHealthy());
+}
