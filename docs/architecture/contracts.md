@@ -20,11 +20,12 @@ envelope has a `result` and no `app_error`; a valid failure has an
 `app_error` and no `result`.
 
 ```zig
-const ExampleEnvelope = zaibase.contracts.envelope.Envelope(struct {
+const ExampleResult = struct {
     name: []const u8,
-});
+};
+const ExampleEnvelope = zaibase.contracts.envelope.Envelope(ExampleResult);
 
-const value = .{ .name = "app.meta" };
+const value = ExampleResult{ .name = "app.meta" };
 const success = ExampleEnvelope.success(value, .{
     .request_id = "req_01",
     .trace_id = "trc_01",
@@ -32,6 +33,10 @@ const success = ExampleEnvelope.success(value, .{
 });
 try std.testing.expect(success.isValid());
 ```
+
+The same types are also re-exported from the package root as `zaibase.Envelope`,
+`zaibase.EnvelopeMeta`, `zaibase.TaskAccepted`, `zaibase.CapabilityGroup`,
+`zaibase.CapabilityFlag` and `zaibase.CapabilityManifest`.
 
 ```zig
 pub fn Envelope(comptime ResultType: type) type {
@@ -56,7 +61,7 @@ and `version`.
 Returned when an async command or task is queued:
 
 ```zig
-const accepted = zaibase.contracts.TaskAccepted{
+const accepted = zaibase.contracts.envelope.TaskAccepted{
     .task_id = "task_000001",
     .state = "queued",
 };
@@ -72,7 +77,7 @@ items plus boolean feature flags. Slices are borrowed; the caller owns their
 lifetime.
 
 ```zig
-const manifest = zaibase.contracts.CapabilityManifest{
+const manifest = zaibase.contracts.capability_manifest.CapabilityManifest{
     .groups = &.{
         .{ .key = "adapters", .items = &.{ "cli", "http" } },
         .{ .key = "providers", .items = &.{"openai"} },
