@@ -44,6 +44,43 @@ is a scope difference, not a claim that one replaces the other.
 
 ## Recent Changes
 
+### Testing, Robustness & CI Hardening (Unreleased)
+
+- **Denser module tests**: added unit tests across observability
+  (multi/memory observer flush & fan-out, metrics counters/malformed
+  payloads/vtable dispatch, log observer subsystem truncation, nested request
+  trace scope restore, method/summary trace idempotency and levels, JSONL
+  escaping), runtime (event bus limits/cursors/filters, stream event
+  escaping, file sink, capability manifest escaping, task runner error
+  transitions/async failures, AppContext file sinks), effects (missing env
+  values, fake clock deadlines, filesystem vtable lifecycle, process runner
+  limits/stdin), app (registry clone, dispatcher allowed sources/missing
+  handlers/validation), workflow (missing task runner/event bus) and config
+  (parser rejection/escapes, loader snapshot/env edge cases, store unchanged
+  writes/escapes, pipeline preview/unconfigured/unchanged writes): now
+  **435 unit + 4 integration + 9 robustness tests**.
+- **Robustness suite** (`tests/robustness.zig`, wired into `zig build test`):
+  deterministic fixed-seed fuzzing for `WorkflowCheckpoint.fromJson`,
+  `renderJsonEvent`, capability-manifest JSON and `ConfigValueParser`, plus
+  concurrent stress tests for `MemoryObserver`, `MetricsObserver`,
+  `MemoryEventBus`, `TaskRunner` async jobs and `TokenBudget`.
+- **CI runner fix**: macOS matrix runner switched from `macos-latest`
+  (macOS 26 Arm64, whose hosted capacity queue timed out after 15 minutes) to
+  `macos-15-intel`, which also exercises the x86_64-macos toolchain download
+  path (`aarch64-macos` is exercised locally).
+- **Fixes found by the new tests**: `JsonlFileObserver` now writes at the
+  tracked end offset instead of overwriting the file head and escapes topic
+  control characters; `RequestTrace.begin` mixes a monotonic counter with
+  wall-clock nanoseconds so nested requests get distinct trace ids; and
+  `TaskRunner.markFailed` no longer double-frees the error code when a
+  transition is rejected.
+- **Windows evaluation**: `zig build -Dtarget=x86_64-windows-gnu` and
+  `zig test --test-no-exec -target x86_64-windows-gnu src/root.zig` first fail
+  at `src/effects/process_runner.zig` (`pollExited` uses POSIX
+  `waitpid`/status decoding); later blockers were not evaluated because the
+  build stops at that error. Windows is not yet a supported target and no
+  Windows CI job was added.
+
 ### 0.5.0 Release Hardening, Module Docs & Tests
 
 - **Pinned Zig toolchain in CI**: `.github/actions/setup-zig` downloads the
@@ -63,7 +100,7 @@ is a scope difference, not a claim that one replaces the other.
   directories, clear persistence, malformed fields), `contracts` (envelope
   validity/meta defaults, empty manifest) and `servicekit` (reverse-order
   stop, start-failure short-circuit, health aggregation): 401 unit + 4
-  integration tests.
+  integration tests at the 0.5.0 release.
 
 ### RSI Durability, Promotion Gate & Change Versions
 
@@ -375,21 +412,24 @@ cancellation and snapshot resume; `examples/` holds all 16 runnable demos.
 
 ```bash
 zig build          # compile the framework and every example
-zig build test     # unit tests (src/) + integration tests (tests/)
+zig build test     # unit tests (src/) + integration & robustness tests (tests/)
 zig build fmt      # check formatting of src/, examples/ and tests/
 zig build bench    # ReleaseSmall benchmark report + 512 KiB binary-size gate
 ```
 
-All 401 unit tests and 4 integration tests pass on Zig 0.17.1 (macOS); CI runs
-the same suite on Ubuntu and macOS using a pinned official Zig 0.17.1 tarball
-with SHA-256 verification. Integration tests live in
-`tests/integration.zig` (loopback HTTP retry and incremental SSE, MCP stdio
-subprocess, file-checkpoint workflow resume) with a small loopback helper in
-`tests/support/loopback.zig`; `tests/bench.zig` is the benchmark/size-gate
-program. CI also runs `zig build bench`, and the `Release` workflow verifies
-the tag against the package version and publishes a GitHub Release with
-generated notes on `v*` tags (no binary artifact is packaged; zaibase is a
-library).
+All 435 unit tests, 4 integration tests and 9 robustness/fuzz/stress tests pass
+on Zig 0.17.1 (macOS arm64); CI is configured to run the same suite on
+Ubuntu and macOS (`macos-15-intel`) using a pinned official Zig 0.17.1
+tarball with SHA-256 verification. Integration tests live in `tests/integration.zig` (loopback
+HTTP retry and incremental SSE, MCP stdio subprocess, file-checkpoint workflow
+resume) with a small loopback helper in `tests/support/loopback.zig`;
+`tests/robustness.zig` holds deterministic PRNG fuzzing and concurrency
+stress tests; `tests/bench.zig` is the benchmark/size-gate program. Windows is
+not yet a supported target (the `x86_64-windows-gnu` cross build currently
+fails in the process runner's POSIX wait path). CI also runs `zig build
+bench`, and the `Release` workflow verifies the tag against the package
+version and publishes a GitHub Release with generated notes on `v*` tags (no
+binary artifact is packaged; zaibase is a library).
 
 ## Project Structure
 
@@ -411,6 +451,7 @@ src/
 └── root.zig       # Public module exports
 tests/
 ├── integration.zig       # End-to-end tests (loopback HTTP/SSE, MCP stdio, workflow resume)
+├── robustness.zig        # Deterministic fuzzing and concurrency stress tests
 ├── bench.zig             # ReleaseSmall benchmark + binary-size gate
 └── support/loopback.zig  # Minimal loopback HTTP server helper
 ```

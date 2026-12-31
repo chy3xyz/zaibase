@@ -181,3 +181,25 @@ test "config parser parses object and array json values" {
     defer array_value.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), array_value.array.len);
 }
+
+test "config parser rejects malformed values and decodes json escapes" {
+    try std.testing.expectError(error.InvalidCharacter, ConfigValueParser.parseRawValue(std.testing.allocator, .integer, "bad"));
+    try std.testing.expectError(error.InvalidBooleanValue, ConfigValueParser.parseRawValue(std.testing.allocator, .boolean, "yes"));
+    try std.testing.expectError(error.InvalidJsonString, ConfigValueParser.parseJsonValue(std.testing.allocator, .string, "missing quotes"));
+    try std.testing.expectError(error.InvalidJsonString, ConfigValueParser.parseJsonValue(std.testing.allocator, .string, "\"bad\\xescape\""));
+    try std.testing.expectError(error.InvalidJsonObject, ConfigValueParser.parseJsonValue(std.testing.allocator, .object, "[]"));
+    try std.testing.expectError(error.InvalidJsonArray, ConfigValueParser.parseJsonValue(std.testing.allocator, .array, "{}"));
+    try std.testing.expectError(error.InvalidJsonInteger, ConfigValueParser.parseJsonStdValue(std.testing.allocator, .integer, .{ .string = "x" }));
+
+    const escaped = try ConfigValueParser.parseJsonValue(std.testing.allocator, .string, " \"line\\nquote\\\"slash\\\\tab\\t\" ");
+    defer escaped.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("line\nquote\"slash\\tab\t", escaped.string);
+
+    const trimmed_int = try ConfigValueParser.parseJsonValue(std.testing.allocator, .integer, " \n 42 \t");
+    defer trimmed_int.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i64, 42), trimmed_int.integer);
+
+    const object = try ConfigValueParser.parseJsonValue(std.testing.allocator, .object, "{\"nested\":{\"a\":1},\"list\":[true,null,\"x\"]}");
+    defer object.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), object.object.len);
+}

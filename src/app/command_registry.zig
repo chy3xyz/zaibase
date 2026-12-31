@@ -115,3 +115,45 @@ test "command registry rejects duplicate method" {
         .method = "app.meta",
     }));
 }
+
+test "command registry clones definitions independently of caller buffers" {
+    var registry = CommandRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+
+    const owned_description = try std.testing.allocator.dupe(u8, "runs diagnostics");
+    defer std.testing.allocator.free(owned_description);
+    const Handler = struct {
+        fn call(_: *const CommandContext) anyerror![]const u8 {
+            return "{}";
+        }
+    };
+    try registry.register(.{
+        .id = "diagnostics.doctor",
+        .method = "diagnostics.doctor",
+        .description = owned_description,
+        .authority = .operator,
+        .allowed_sources = &.{ .cli, .service },
+        .handler = Handler.call,
+    });
+
+    const found = registry.findByMethod("diagnostics.doctor").?;
+    try std.testing.expectEqualStrings("runs diagnostics", found.description);
+    try std.testing.expect(found.authority == .operator);
+    try std.testing.expectEqual(@as(usize, 2), found.allowed_sources.len);
+    try std.testing.expect(found.handler != null);
+}
+
+test "command definition clone owns its strings and allowed sources" {
+    const source = CommandDefinition{
+        .id = "app.meta",
+        .method = "app.meta",
+        .description = "metadata",
+        .allowed_sources = &.{ .cli, .http },
+    };
+    var cloned = try source.clone(std.testing.allocator);
+    defer cloned.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("app.meta", cloned.method);
+    try std.testing.expectEqualStrings("metadata", cloned.description);
+    try std.testing.expectEqual(@as(usize, 2), cloned.allowed_sources.len);
+    try std.testing.expect(cloned.allowed_sources[1] == .http);
+}

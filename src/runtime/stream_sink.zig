@@ -100,3 +100,24 @@ test "array list sink records writes and flushes" {
     try std.testing.expectEqualStrings("hello", output);
     try std.testing.expectEqual(@as(usize, 1), sink.flush_count);
 }
+
+test "file sink writes bytes to an open file" {
+    const io = std.Io.Threaded.global_single_threaded.*.io();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const root_path = try tmp_dir.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root_path);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "sink.txt" });
+    defer std.testing.allocator.free(file_path);
+
+    var file = try std.Io.Dir.cwd().createFile(io, file_path, .{ .truncate = true });
+    const sink = fileSink(&file);
+    try sink.writeAll("hello");
+    try sink.writeAll(" world");
+    try sink.flush();
+    file.close(io);
+
+    const content = try tmp_dir.dir.readFileAlloc(io, "sink.txt", std.testing.allocator, std.Io.Limit.limited(1024));
+    defer std.testing.allocator.free(content);
+    try std.testing.expectEqualStrings("hello world", content);
+}

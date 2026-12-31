@@ -113,3 +113,14 @@ test "native env provider supports required and has queries" {
     try std.testing.expect(value.len > 0);
     try std.testing.expect(provider.has(key));
 }
+
+test "native env provider surfaces missing required values and interface" {
+    var provider_impl = NativeEnvProvider.init();
+    const provider = provider_impl.provider();
+    try std.testing.expectEqualStrings("native", provider.name());
+    try std.testing.expect(!provider.has("FRAMEWORK_MISSING_ENV_PROVIDER_VALUE"));
+    try std.testing.expectError(error.EnvironmentVariableNotFound, provider.getRequired(std.testing.allocator, "FRAMEWORK_MISSING_ENV_PROVIDER_VALUE"));
+    const optional = try provider.getOptional(std.testing.allocator, "FRAMEWORK_MISSING_ENV_PROVIDER_VALUE");
+    try std.testing.expect(optional == null);
+    provider.deinit(std.testing.allocator);
+}

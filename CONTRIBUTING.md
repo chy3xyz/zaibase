@@ -23,13 +23,19 @@ library; changes should keep it small, explicit and dependency-free.
 - Zig **0.17.1** (see `build.zig.zon` `minimum_zig_version`).
 - No external dependencies, no code generation, no external network access
   required for the test suite (integration tests use a loopback socket and
-  local subprocesses; the stdio test is skipped on Windows).
+  local subprocesses; the MCP stdio and checkpoint-resume integration tests
+  are skipped on Windows).
+- Configured CI targets: Ubuntu x86_64 and macOS (`macos-15-intel`; macOS
+  arm64 is verified locally). Windows is not yet supported — the
+  `x86_64-windows-gnu` cross build first fails in
+  `src/effects/process_runner.zig` because its timeout path uses POSIX
+  `waitpid` (later blockers are not evaluated).
 
 ## Build, test and format
 
 ```bash
 zig build              # compile the library and every example
-zig build test         # unit tests (src/) + integration tests (tests/, offline)
+zig build test         # unit, integration and robustness tests (src/, tests/, offline)
 zig build fmt          # check formatting of src/, examples/ and tests/
 zig build bench        # run the ReleaseSmall benchmark + size gate
 ```
@@ -43,7 +49,9 @@ All tests use `std.testing.allocator` and must finish with **0 leaks** and
 2. Add or update tests:
    - unit tests live next to the code in `src/**`;
    - end-to-end tests (loopback HTTP, subprocess, file persistence) live in
-     `tests/integration.zig`.
+     `tests/integration.zig`;
+   - deterministic fuzz/malformed-input and concurrency stress tests live in
+     `tests/robustness.zig`.
 3. Run the full gate locally: `zig build fmt && zig build && zig build test`.
 4. Update `README.md` / `docs/architecture/*.md` when user-visible behaviour
    changes, and add an entry under `CHANGELOG.md` → `Unreleased`.

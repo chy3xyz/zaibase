@@ -361,3 +361,31 @@ test "app context can build config pipeline with shared stores" {
     try std.testing.expectEqual(@as(usize, 1), app_context.config_change_log.count());
     try std.testing.expectEqual(@as(usize, 1), app_context.config_side_effects.count());
 }
+
+test "app context wires file sinks for logs and observer events" {
+    const io = std.Io.Threaded.global_single_threaded.*.io();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const root_path = try tmp_dir.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root_path);
+    const log_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "app.log.jsonl" });
+    defer std.testing.allocator.free(log_path);
+    const observer_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "events.jsonl" });
+    defer std.testing.allocator.free(observer_path);
+
+    var app_context = try AppContext.init(std.testing.allocator, io, .{
+        .console_log_enabled = false,
+        .log_file_path = log_path,
+        .observer_file_path = observer_path,
+    });
+    app_context.logger.info("file sink ready", &.{});
+    app_context.observer().record("config.changed", "{\"changedCount\":1}");
+    app_context.deinit();
+
+    const log_content = try tmp_dir.dir.readFileAlloc(io, "app.log.jsonl", std.testing.allocator, std.Io.Limit.limited(8192));
+    defer std.testing.allocator.free(log_content);
+    try std.testing.expect(std.mem.indexOf(u8, log_content, "file sink ready") != null);
+    const observer_content = try tmp_dir.dir.readFileAlloc(io, "events.jsonl", std.testing.allocator, std.Io.Limit.limited(8192));
+    defer std.testing.allocator.free(observer_content);
+    try std.testing.expect(std.mem.indexOf(u8, observer_content, "config.changed") != null);
+}

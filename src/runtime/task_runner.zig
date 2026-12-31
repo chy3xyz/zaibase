@@ -217,8 +217,9 @@ pub const TaskRunner = struct {
     }
 
     pub fn markFailed(self: *Self, id: []const u8, error_code: ?[]const u8) anyerror!void {
+        // transitionToFailed consumes owned_error_code on every path: it frees
+        // it when the transition is rejected and stores it on success.
         const owned_error_code = if (error_code) |value| try self.allocator.dupe(u8, value) else null;
-        errdefer if (owned_error_code) |value| self.allocator.free(value);
         try self.transitionToFailed(id, owned_error_code);
     }
 
@@ -679,4 +680,58 @@ test "task runner executes async jobs and stores result" {
     try std.testing.expectEqualStrings("{\"ok\":true}", summary.result_json.?);
     try std.testing.expect(observer.count() >= 3);
     try std.testing.expect(event_bus.count() >= 3);
+}
+
+test "task runner rejects unknown ids and invalid transitions with error codes" {
+    var runner = TaskRunner.init(std.testing.allocator);
+    defer runner.deinit();
+
+    try std.testing.expectError(error.TaskNotFound, runner.markRunning("missing"));
+    try std.testing.expectError(error.TaskNotFound, runner.markFailed("missing", "TASK_FAILED"));
+    try std.testing.expectError(error.TaskNotFound, runner.markSucceeded("missing"));
+    try std.testing.expectError(error.TaskNotFound, runner.cancel("missing"));
+    try std.testing.expect((try runner.snapshotById(std.testing.allocator, "missing")) == null);
+    try std.testing.expectError(error.TaskWaitTimeout, runner.waitForCompletion(std.testing.allocator, "missing", 0));
+
+    const accepted = try runner.submit("diagnostics.doctor", "req_state");
+    try runner.markRunning(accepted.task_id);
+    try std.testing.expectError(error.InvalidTaskTransition, runner.markRunning(accepted.task_id));
+    try runner.cancel(accepted.task_id);
+    try std.testing.expectError(error.InvalidTaskTransition, runner.cancel(accepted.task_id));
+    try std.testing.expectError(error.InvalidTaskTransition, runner.markFailed(accepted.task_id, "LATE_FAILURE"));
+    try std.testing.expectError(error.InvalidTaskTransition, runner.markSucceeded(accepted.task_id));
+
+    const failed = try runner.submit("diagnostics.doctor", "req_failed");
+    try runner.markFailed(failed.task_id, "TASK_FAILED");
+    try std.testing.expectError(error.InvalidTaskTransition, runner.markFailed(failed.task_id, "AGAIN"));
+    try std.testing.expectError(error.InvalidTaskTransition, runner.markRunning(failed.task_id));
+}
+
+test "task runner async job failure records error code" {
+    const FailingJob = struct {
+        fn run(_: *anyopaque, _: std.mem.Allocator) anyerror![]u8 {
+            return error.JobBoom;
+        }
+        fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            allocator.destroy(self);
+        }
+    };
+
+    var runner = TaskRunner.init(std.testing.allocator);
+    defer runner.deinit();
+
+    const job = try std.testing.allocator.create(FailingJob);
+    job.* = .{};
+    const accepted = try runner.submitJob("diagnostics.doctor", null, .{
+        .ptr = @ptrCast(job),
+        .vtable = &.{ .run = FailingJob.run, .deinit = FailingJob.deinit },
+    });
+
+    var summary = try runner.waitForCompletion(std.testing.allocator, accepted.task_id, 2000);
+    defer summary.deinit(std.testing.allocator);
+    try std.testing.expectEqual(TaskState.failed, summary.state);
+    try std.testing.expectEqualStrings("JobBoom", summary.error_code.?);
+    try std.testing.expect(summary.result_json == null);
+    try std.testing.expectEqual(@as(usize, 1), runner.countByState(.failed));
 }

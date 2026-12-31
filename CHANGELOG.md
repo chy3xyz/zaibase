@@ -6,6 +6,48 @@ All notable changes to zaibase are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Robustness test suite under `tests/robustness.zig` (wired into
+  `zig build test`): deterministic fixed-seed fuzzing for
+  `WorkflowCheckpoint.fromJson`, `renderJsonEvent`, capability-manifest
+  JSON and `ConfigValueParser`, plus concurrent stress tests for
+  `MemoryObserver`, `MetricsObserver`, `MemoryEventBus`, `TaskRunner`
+  async jobs and `TokenBudget`.
+- Denser unit tests across observability, runtime, effects, app, workflow and
+  config (observer fan-out/metrics/malformed payloads/JSONL escaping, nested
+  request trace scope, trace idempotency, event bus cursors/limits, task
+  runner error transitions and async failure, filesystem/process runner
+  edge cases, dispatcher source/handler/validation paths, config parser
+  rejection/escapes, loader snapshot/env edge cases, store unchanged writes,
+  pipeline preview/unconfigured/unchanged writes): 435 unit + 4 integration +
+  9 robustness tests.
+
+### Changed
+
+- CI: macOS matrix runner switched from `macos-latest` (macOS 26 Arm64,
+  whose hosted capacity queue exceeded the 15-minute timeout) to
+  `macos-15-intel`; this also exercises the `x86_64-macos` toolchain
+  download branch while `aarch64-macos` is verified locally.
+- Windows support evaluated: `zig build -Dtarget=x86_64-windows-gnu` and
+  `zig test --test-no-exec -target x86_64-windows-gnu src/root.zig` first
+  fail at `src/effects/process_runner.zig` (`pollExited` uses POSIX
+  `waitpid`/status decoding); the build stops there, so later blockers were
+  not evaluated. Windows remains unsupported and no Windows CI job is
+  included.
+
+### Fixed
+
+- `JsonlFileObserver`: consecutive events are written at the tracked end
+  offset instead of overwriting the file head, and topics escape quotes,
+  backslashes and control characters so every line is valid JSON.
+- `RequestTrace.begin`: trace ids now mix a monotonic counter with
+  wall-clock nanoseconds, so nested requests no longer share the same fixed
+  16-character id.
+- `TaskRunner.markFailed`: no longer double-frees the duplicated error code
+  when the transition is rejected (`TaskNotFound` /
+  `InvalidTaskTransition`).
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

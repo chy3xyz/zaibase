@@ -363,3 +363,32 @@ test "native process runner injects env vars" {
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("effects-ok", trimLineEndings(result.stdout));
 }
+
+test "native process runner handles empty argv output limits and stdin" {
+    var runner_inst = NativeProcessRunner.init();
+    try std.testing.expectError(error.EmptyProcessArgv, runner_inst.run(std.testing.allocator, .{ .argv = &.{} }));
+    try std.testing.expectEqualStrings("native", runner_inst.runner().name());
+
+    const long_command = switch (builtin.os.tag) {
+        .windows => "echo 1234567890",
+        else => "printf '1234567890'",
+    };
+    var argv_buf: [3][]const u8 = undefined;
+    const long_argv = shellArgv(long_command, &argv_buf);
+    try std.testing.expectEqual(@as(usize, 3), long_argv.len);
+    try std.testing.expectEqualStrings(long_command, argv_buf[2]);
+    try std.testing.expectError(error.OutputTooLong, runner_inst.run(std.testing.allocator, .{
+        .argv = long_argv,
+        .max_output_bytes = 4,
+    }));
+
+    if (builtin.os.tag == .windows) return;
+    var stdin_result = try runner_inst.run(std.testing.allocator, .{
+        .argv = &.{"cat"},
+        .stdin = "stdin payload",
+    });
+    defer stdin_result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i32, 0), stdin_result.exit_code);
+    try std.testing.expectEqualStrings("stdin payload", stdin_result.stdout);
+    try std.testing.expectEqualStrings("", stdin_result.stderr);
+}

@@ -121,3 +121,27 @@ test "method trace emits entry and exit logs" {
     try std.testing.expectEqualStrings("ENTRY", memory_sink.recordAt(0).?.message);
     try std.testing.expectEqualStrings("EXIT", memory_sink.recordAt(1).?.message);
 }
+
+test "method trace finish is idempotent and error finish logs once" {
+    var memory_sink = core.logging.sinks.Memory.init(std.testing.allocator, 8);
+    defer memory_sink.deinit();
+    var logger = core.logging.Logger.init(memory_sink.asLogSink(), .trace);
+    defer logger.deinit();
+
+    var first = try MethodTrace.begin(std.testing.allocator, &logger, "Controller.Auth.Login", "{}", 1000);
+    defer first.deinit();
+    first.finishSuccess("Ok(200)", false);
+    first.finishSuccess("Ok(200)", false);
+    first.finishError("Timeout", "CORE_TIMEOUT", false);
+    try std.testing.expectEqual(@as(usize, 2), memory_sink.count());
+
+    var second = try MethodTrace.begin(std.testing.allocator, &logger, "Controller.Auth.Login", "{}", null);
+    defer second.deinit();
+    second.finishError("Timeout", "CORE_TIMEOUT", true);
+    second.finishError("Timeout", "CORE_TIMEOUT", true);
+    try std.testing.expectEqual(@as(usize, 4), memory_sink.count());
+    const latest = memory_sink.latest().?;
+    try std.testing.expectEqual(core.logging.LogRecordKind.method, latest.kind);
+    try std.testing.expectEqualStrings("ERROR", latest.message);
+    try std.testing.expect(latest.level == .warn);
+}

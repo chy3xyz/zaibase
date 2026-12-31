@@ -93,3 +93,26 @@ test "log observer bridges observer events into logger" {
     try std.testing.expectEqualStrings("observer", sink.latest().?.subsystem);
     try std.testing.expectEqualStrings("observer event", sink.latest().?.message);
 }
+
+test "log observer truncates subsystem and dispatches through interface" {
+    const memory_sink_model = @import("../core/logging/root.zig");
+
+    var sink = memory_sink_model.sinks.Memory.init(std.testing.allocator, 4);
+    defer sink.deinit();
+    var logger = Logger.init(sink.asLogSink(), .info);
+    defer logger.deinit();
+
+    var long_name: [120]u8 = undefined;
+    @memset(&long_name, 'x');
+    var observer = LogObserver.init(&logger, &long_name);
+    try std.testing.expectEqual(@as(usize, 96), observer.subsystem().len);
+
+    const interface = observer.asObserver();
+    interface.record("task.queued", "{}");
+    interface.flush();
+
+    try std.testing.expectEqual(@as(usize, 1), observer.record_count);
+    try std.testing.expectEqual(@as(usize, 1), observer.flush_count);
+    try std.testing.expectEqualStrings(observer.subsystem(), sink.latest().?.subsystem);
+    try std.testing.expectEqualStrings("observer event", sink.latest().?.message);
+}

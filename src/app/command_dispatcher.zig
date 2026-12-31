@@ -854,3 +854,125 @@ test "command dispatcher maps handler failure to shared app error" {
     try std.testing.expect(!envelope.ok);
     try std.testing.expectEqualStrings(core.error_model.code.CORE_TIMEOUT, envelope.app_error.?.code);
 }
+
+test "command dispatcher enforces allowed sources per command" {
+    const Handler = struct {
+        fn call(_: *const CommandContext) anyerror![]const u8 {
+            return "{}";
+        }
+    };
+
+    var registry = CommandRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.register(.{
+        .id = "cli.only",
+        .method = "cli.only",
+        .allowed_sources = &.{.cli},
+        .handler = Handler.call,
+    });
+
+    const dispatcher = CommandDispatcher.initWithRegistry(std.testing.allocator, null, &registry);
+    const denied = try dispatcher.dispatch(.{
+        .request_id = "req_src_1",
+        .method = "cli.only",
+        .params = &.{},
+        .source = .http,
+    }, false);
+    try std.testing.expect(!denied.ok);
+    try std.testing.expectEqualStrings(core.error_model.code.CORE_METHOD_NOT_ALLOWED, denied.app_error.?.code);
+
+    const allowed = try dispatcher.dispatch(.{
+        .request_id = "req_src_2",
+        .method = "cli.only",
+        .params = &.{},
+        .source = .cli,
+    }, false);
+    try std.testing.expect(allowed.ok);
+}
+
+test "command dispatcher reports missing handlers and missing task runner" {
+    const AsyncHandler = struct {
+        fn call(_: *const CommandContext) anyerror![]const u8 {
+            return "{}";
+        }
+    };
+
+    var registry = CommandRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.register(.{
+        .id = "sync.missing",
+        .method = "sync.missing",
+    });
+    try registry.register(.{
+        .id = "async.missing_handler",
+        .method = "async.missing_handler",
+        .execution_mode = .async_task,
+    });
+    try registry.register(.{
+        .id = "async.missing_runner",
+        .method = "async.missing_runner",
+        .execution_mode = .async_task,
+        .async_handler = AsyncHandler.call,
+    });
+
+    const dispatcher = CommandDispatcher.initWithRegistry(std.testing.allocator, null, &registry);
+    const sync_missing = try dispatcher.dispatch(.{
+        .request_id = "req_missing_1",
+        .method = "sync.missing",
+        .params = &.{},
+        .source = .cli,
+    }, false);
+    try std.testing.expect(!sync_missing.ok);
+    try std.testing.expectEqualStrings(core.error_model.code.CORE_INTERNAL_ERROR, sync_missing.app_error.?.code);
+
+    const async_missing_runner = try dispatcher.dispatch(.{
+        .request_id = "req_missing_2",
+        .method = "async.missing_runner",
+        .params = &.{},
+        .source = .cli,
+    }, false);
+    try std.testing.expect(!async_missing_runner.ok);
+    try std.testing.expectEqualStrings(core.error_model.code.RUNTIME_TASK_FAILED, async_missing_runner.app_error.?.code);
+
+    var task_runner = TaskRunner.init(std.testing.allocator);
+    defer task_runner.deinit();
+    const dispatcher_with_runner = CommandDispatcher.initWithServices(std.testing.allocator, null, &registry, &task_runner);
+    const async_missing_handler = try dispatcher_with_runner.dispatch(.{
+        .request_id = "req_missing_3",
+        .method = "async.missing_handler",
+        .params = &.{},
+        .source = .cli,
+    }, false);
+    try std.testing.expect(!async_missing_handler.ok);
+    try std.testing.expectEqualStrings(core.error_model.code.CORE_INTERNAL_ERROR, async_missing_handler.app_error.?.code);
+    try std.testing.expectEqual(@as(usize, 0), task_runner.count());
+}
+
+test "command dispatcher maps validation failures into the envelope" {
+    const Handler = struct {
+        fn call(_: *const CommandContext) anyerror![]const u8 {
+            return "{}";
+        }
+    };
+
+    var registry = CommandRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.register(.{
+        .id = "config.set",
+        .method = "config.set",
+        .params = &.{
+            .{ .key = "path", .required = true, .value_kind = .string, .rules = &.{.non_empty_string} },
+        },
+        .handler = Handler.call,
+    });
+
+    const dispatcher = CommandDispatcher.initWithRegistry(std.testing.allocator, null, &registry);
+    const envelope = try dispatcher.dispatch(.{
+        .request_id = "req_validation_1",
+        .method = "config.set",
+        .params = &.{.{ .key = "path", .value = .{ .string = "" } }},
+        .source = .cli,
+    }, false);
+    try std.testing.expect(!envelope.ok);
+    try std.testing.expect(std.mem.startsWith(u8, envelope.app_error.?.code, "VALIDATION_"));
+}

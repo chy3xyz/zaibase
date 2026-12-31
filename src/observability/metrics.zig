@@ -218,3 +218,80 @@ test "metrics observer tracks command and task counters" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.task_results_written);
     try std.testing.expectEqual(@as(usize, 1), snapshot.flush_count);
 }
+
+test "metrics observer tracks failure validation and remaining task counters" {
+    var observer = MetricsObserver.init();
+    observer.record("command.failed", "{\"durationMs\":3}");
+    observer.record("command.accepted", "{\"durationMs\":1}");
+    observer.record("command.validation_failed", "{\"durationMs\":2}");
+    observer.record("config.validation_failed", "{\"changedCount\":9}");
+    observer.record("task.queued", "{}");
+    observer.record("task.running", "{}");
+    observer.record("task.failed", "{\"durationMs\":4}");
+    observer.record("task.queued", "{}");
+    observer.record("task.running", "{}");
+    observer.record("task.cancelled", "{\"durationMs\":6}");
+    observer.record("task.succeeded", "{\"durationMs\":8}");
+    observer.flush();
+
+    const snapshot = observer.snapshot();
+    try std.testing.expectEqual(@as(usize, 11), snapshot.total_events);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.command_failed);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.command_accepted);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.validation_failed);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.config_validation_failed);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.config_changed_fields);
+    try std.testing.expectEqual(@as(u64, 6), snapshot.total_request_duration_ms);
+    try std.testing.expectEqual(@as(u64, 2), snapshot.last_request_duration_ms);
+    try std.testing.expectEqual(@as(usize, 3), snapshot.request_duration_samples);
+    try std.testing.expectEqual(@as(usize, 2), snapshot.task_queued);
+    try std.testing.expectEqual(@as(usize, 2), snapshot.task_running);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.task_failed);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.task_cancelled);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.task_succeeded);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.task_results_written);
+    try std.testing.expectEqual(@as(u64, 18), snapshot.total_task_duration_ms);
+    try std.testing.expectEqual(@as(u64, 8), snapshot.last_task_duration_ms);
+    try std.testing.expectEqual(@as(usize, 3), snapshot.task_duration_samples);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.active_tasks);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.queue_depth);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.max_active_tasks);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.max_queue_depth);
+}
+
+test "metrics observer ignores malformed payload fields and clamps counters" {
+    var observer = MetricsObserver.init();
+    observer.record("command.started", "{\"durationMs\":-5}");
+    observer.record("command.started", "{}");
+    observer.record("command.started", "{\"durationMs\":\"12\"}");
+    observer.record("config.changed", "{\"changedCount\":-1,\"requiresRestart\":\"yes\",\"sideEffectCount\":true}");
+    observer.record("task.failed", "{}");
+    observer.record("task.succeeded", "{\"durationMs\":7}");
+    observer.record("unrelated.topic", "not json");
+
+    const snapshot = observer.snapshot();
+    try std.testing.expectEqual(@as(usize, 7), snapshot.total_events);
+    try std.testing.expectEqual(@as(usize, 3), snapshot.command_started);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.request_duration_samples);
+    try std.testing.expectEqual(@as(u64, 0), snapshot.total_request_duration_ms);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.config_changed_fields);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.config_side_effect_runs);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.config_restart_required_writes);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.active_tasks);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.task_failed);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.task_succeeded);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.task_duration_samples);
+    try std.testing.expectEqual(@as(u64, 7), snapshot.total_task_duration_ms);
+}
+
+test "metrics observer dispatches through observer interface" {
+    var observer = MetricsObserver.init();
+    const interface = observer.asObserver();
+    interface.record("command.completed", "{\"durationMs\":4}");
+    interface.flush();
+
+    const snapshot = observer.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), snapshot.command_completed);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.flush_count);
+    try std.testing.expectEqual(@as(u64, 4), snapshot.total_request_duration_ms);
+}

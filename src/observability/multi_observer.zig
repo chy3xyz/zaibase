@@ -74,3 +74,27 @@ test "multi observer fans out events" {
     try std.testing.expectEqual(@as(usize, 1), first.count());
     try std.testing.expectEqual(@as(usize, 1), second.count());
 }
+
+test "multi observer flushes every observer and tolerates empty list" {
+    var first = observer_model.MemoryObserver.init(std.testing.allocator);
+    defer first.deinit();
+    var second = observer_model.MemoryObserver.init(std.testing.allocator);
+    defer second.deinit();
+
+    var multi = try MultiObserver.init(std.testing.allocator, &.{ first.asObserver(), second.asObserver() });
+    defer multi.deinit();
+
+    const observer = multi.asObserver();
+    observer.record("task.queued", "{}");
+    observer.flush();
+    try std.testing.expectEqual(@as(usize, 1), first.count());
+    try std.testing.expectEqual(@as(usize, 1), second.count());
+    try std.testing.expectEqual(@as(usize, 1), first.flush_count);
+    try std.testing.expectEqual(@as(usize, 1), second.flush_count);
+
+    var empty = try MultiObserver.init(std.testing.allocator, &.{});
+    defer empty.deinit();
+    const empty_observer = empty.asObserver();
+    empty_observer.record("task.running", "{}");
+    empty_observer.flush();
+}

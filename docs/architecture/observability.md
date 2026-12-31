@@ -49,7 +49,9 @@ failures (for example `JsonlFileObserver` sets `degraded = true` and bumps
   `"observer event"` in a named subsystem with `topic` and
   `payload_json` fields; `flush` flushes the logger.
 - `JsonlFileObserver`: appends one JSON object per line
-  (`{"topic":...,"ts":<unix ms>,"payload":<raw json>}`), tracks
+  (`{"topic":...,"ts":<unix ms>,"payload":<raw json>}`) by writing at the
+  tracked end offset (`current_bytes`), and escapes quotes, backslashes and
+  control characters in topics so every line stays valid JSON. It tracks
   `current_bytes`, `flush_count`, `dropped_events` and `degraded`.
   Calls are best-effort: write errors mark the observer degraded instead of
   propagating.
@@ -82,8 +84,9 @@ logger can query. See [logging.md](logging.md) for `TraceContext` and log
 record kinds.
 
 - **RequestTrace**: `request_trace.begin(allocator, logger, source,
-  request_id, method, path_or_target, query)` generates a 16-character trace
-  id, installs it in the trace scope and logger provider, and logs
+  request_id, method, path_or_target, query)` generates a fresh
+  16-character trace id (monotonic counter mixed with wall-clock
+  nanoseconds), installs it in the trace scope and logger provider, and logs
   `Request started` under the `request` subsystem. `complete(logger,
   trace, status_code, error_code)` logs `Request completed` with duration.
   `trace.deinit()` restores the previous context/provider and frees the id.

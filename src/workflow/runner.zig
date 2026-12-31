@@ -903,3 +903,36 @@ test "workflow runner discards checkpoints written for a changed definition" {
     try std.testing.expectEqual(@as(usize, 2), Changed.first_calls);
     try std.testing.expectEqual(@as(usize, 2), Changed.other_calls);
 }
+
+test "workflow runner reports missing task runner and event bus" {
+    var app_context = try runtime.AppContext.init(std.testing.allocator, std.Io.Threaded.global_single_threaded.*.io(), .{
+        .console_log_enabled = false,
+    });
+    defer app_context.deinit();
+
+    var effects_runtime = effects.EffectsRuntime.init(.{});
+    var runner = WorkflowRunner.init(
+        std.testing.allocator,
+        app_context.makeDispatcher(),
+        &effects_runtime,
+        null,
+        null,
+        null,
+    );
+
+    const submit_steps = [_]step_types.WorkflowStep{
+        .{ .command = .{ .method = "demo.missing" } },
+    };
+    try std.testing.expectError(error.TaskRunnerNotConfigured, runner.submit(.{
+        .id = "workflow.no_task_runner",
+        .steps = submit_steps[0..],
+    }));
+
+    const event_steps = [_]step_types.WorkflowStep{
+        .{ .emit_event = .{ .topic = "workflow.test", .payload_json = "{}" } },
+    };
+    try std.testing.expectError(error.EventBusNotConfigured, runner.run(.{
+        .id = "workflow.no_event_bus",
+        .steps = event_steps[0..],
+    }));
+}

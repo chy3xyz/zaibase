@@ -110,17 +110,19 @@ fn logCompleted(logger: *Logger, trace: *const RequestTrace, status_code: ?u16, 
     logger.child("request").logKind(.info, core.logging.LogRecordKind.request, "Request completed", fields_storage[0..count]);
 }
 
+var trace_id_counter = std.atomic.Value(u64).init(0);
+
 fn generateTraceId(allocator: std.mem.Allocator) anyerror![]u8 {
-    var bytes: [8]u8 = undefined;
-    var prng = std.Random.DefaultPrng.init(0);
-    prng.random().bytes(&bytes);
-    var out: [16]u8 = undefined;
-    const alphabet = "0123456789abcdef";
-    for (bytes, 0..) |byte, index| {
-        out[index * 2] = alphabet[byte >> 4];
-        out[index * 2 + 1] = alphabet[byte & 0x0f];
-    }
-    return allocator.dupe(u8, out[0..]);
+    // Mix wall-clock nanoseconds with a monotonically increasing sequence
+    // counter so nested/concurrent requests receive distinct ids in practice.
+    const io = std.Io.Threaded.global_single_threaded.*.io();
+    const now_ns: u64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
+    const sequence = trace_id_counter.fetchAdd(1, .acq_rel);
+    var seed = now_ns ^ (sequence *% 0x9e3779b97f4a7c15);
+    seed ^= seed >> 30;
+    seed *%= 0xbf58476d1ce4e5b9;
+    seed ^= seed >> 27;
+    return std.fmt.allocPrint(allocator, "{x:0>16}", .{seed});
 }
 
 test "request trace generates 16-char trace id" {
@@ -137,4 +139,44 @@ test "request trace generates 16-char trace id" {
     try std.testing.expectEqual(@as(usize, 2), memory_sink.count());
     try std.testing.expectEqual(core.logging.LogRecordKind.request, memory_sink.recordAt(0).?.kind);
     try std.testing.expectEqual(core.logging.LogRecordKind.request, memory_sink.recordAt(1).?.kind);
+}
+
+test "request trace restores nested trace scope and logger provider" {
+    var memory_sink = core.logging.sinks.Memory.init(std.testing.allocator, 8);
+    defer memory_sink.deinit();
+    var logger = core.logging.Logger.init(memory_sink.asLogSink(), .trace);
+    defer logger.deinit();
+
+    try std.testing.expect(trace_scope.current().trace_id == null);
+    try std.testing.expect(logger.trace_context_provider == null);
+
+    var outer = try begin(std.testing.allocator, &logger, .http, "req_outer", "GET", "/health", "verbose=1");
+    var outer_deinited = false;
+    defer if (!outer_deinited) outer.deinit();
+    const outer_id = outer.trace_id;
+    try std.testing.expectEqualStrings(outer_id, trace_scope.current().trace_id.?);
+    try std.testing.expect(logger.trace_context_provider != null);
+    const provided = logger.trace_context_provider.?.getCurrent();
+    try std.testing.expectEqualStrings(outer_id, provided.trace_id.?);
+    try std.testing.expectEqualStrings("req_outer", provided.request_id.?);
+
+    {
+        var inner = try begin(std.testing.allocator, &logger, .service, "req_inner", "POST", "/items", null);
+        defer inner.deinit();
+        try std.testing.expect(trace_scope.current().trace_id != null);
+        try std.testing.expect(!std.mem.eql(u8, outer_id, trace_scope.current().trace_id.?));
+        complete(&logger, &inner, null, "CORE_INTERNAL_ERROR");
+    }
+
+    try std.testing.expectEqualStrings(outer_id, trace_scope.current().trace_id.?);
+    try std.testing.expectEqualStrings("req_outer", trace_scope.current().request_id.?);
+    try std.testing.expect(logger.trace_context_provider != null);
+
+    complete(&logger, &outer, 200, null);
+    outer.deinit();
+    outer_deinited = true;
+
+    try std.testing.expect(trace_scope.current().trace_id == null);
+    try std.testing.expect(logger.trace_context_provider == null);
+    try std.testing.expectEqual(@as(usize, 4), memory_sink.count());
 }

@@ -4,7 +4,7 @@
 
 ```bash
 zig build                  # compile
-zig build test             # run unit tests (src/) + integration tests (tests/)
+zig build test             # run unit, integration and robustness tests (src/, tests/)
 zig build bench            # ReleaseSmall benchmark + binary-size gate
 zig-out/bin/logging-basic  # run a logging example
 ```

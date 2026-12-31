@@ -799,3 +799,121 @@ test "config pipeline runs post write hook and exposes summary" {
     try std.testing.expectEqual(@as(usize, 1), post_write_hook.count());
     try std.testing.expectEqual(@as(usize, 1), post_write_hook.records.items[0].changed_count);
 }
+
+test "config pipeline previews writes without mutating store or hooks" {
+    const store_file = @import("store.zig");
+
+    const definitions = [_]FieldDefinition{
+        .{ .key = "gateway.port", .required = true, .requires_restart = true, .value_kind = .integer, .rules = &.{.port} },
+    };
+
+    var memory_store = store_file.MemoryConfigStore.init(std.testing.allocator);
+    defer memory_store.deinit();
+    _ = try memory_store.applyValidatedWrites(&.{
+        .{ .key = "gateway.port", .value = .{ .integer = 8080 } },
+    });
+    var change_log = store_file.MemoryConfigChangeLog.init(std.testing.allocator);
+    defer change_log.deinit();
+    var side_effect_sink = MemoryConfigSideEffectSink.init(std.testing.allocator);
+    defer side_effect_sink.deinit();
+
+    const pipeline = ConfigWritePipeline.initWithDependencies(
+        std.testing.allocator,
+        definitions[0..],
+        &.{},
+        memory_store.asConfigStore(),
+        change_log.asChangeLog(),
+        side_effect_sink.asSideEffect(),
+        null,
+        null,
+        null,
+        null,
+    );
+
+    var preview = try pipeline.previewWrite(&.{
+        .{ .key = "gateway.port", .value = .{ .integer = 9090 } },
+    }, false);
+    defer preview.deinit();
+
+    try std.testing.expect(!preview.applied());
+    try std.testing.expect(preview.report.isOk());
+    try std.testing.expect(preview.requiresRestart());
+    try std.testing.expectEqual(@as(usize, 1), preview.diff_summary.?.changed_count);
+    try std.testing.expectEqual(ConfigChangeKind.updated, preview.diff_summary.?.changes[0].kind);
+    try std.testing.expectEqualStrings("8080", preview.diff_summary.?.changes[0].old_value_json.?);
+    try std.testing.expectEqualStrings("9090", preview.diff_summary.?.changes[0].new_value_json);
+    try std.testing.expectEqual(@as(i64, 8080), memory_store.get("gateway.port").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), change_log.count());
+    try std.testing.expectEqual(@as(usize, 0), side_effect_sink.count());
+    try std.testing.expectEqual(@as(usize, 0), preview.change_log_count);
+    try std.testing.expectEqual(@as(usize, 0), preview.side_effect_count);
+
+    var rejected_preview = try pipeline.previewWrite(&.{
+        .{ .key = "gateway.port", .value = .{ .integer = 0 } },
+    }, false);
+    defer rejected_preview.deinit();
+    try std.testing.expect(!rejected_preview.applied());
+    try std.testing.expect(rejected_preview.diff_summary == null);
+    try std.testing.expectEqual(@as(usize, 1), rejected_preview.report.issueCount());
+}
+
+test "config pipeline reports store not configured" {
+    const definitions = [_]FieldDefinition{
+        .{ .key = "gateway.port", .value_kind = .integer },
+    };
+    const pipeline = ConfigWritePipeline.init(std.testing.allocator, definitions[0..], null);
+    try std.testing.expectError(error.ConfigStoreNotConfigured, pipeline.applyWrite(&.{
+        .{ .key = "gateway.port", .value = .{ .integer = 8080 } },
+    }, false));
+    try std.testing.expectError(error.ConfigStoreNotConfigured, pipeline.previewWrite(&.{
+        .{ .key = "gateway.port", .value = .{ .integer = 8080 } },
+    }, false));
+}
+
+test "config pipeline marks unchanged writes and skips hooks" {
+    const store_file = @import("store.zig");
+
+    const definitions = [_]FieldDefinition{
+        .{ .key = "gateway.port", .required = true, .requires_restart = true, .value_kind = .integer, .rules = &.{.port} },
+    };
+
+    var memory_store = store_file.MemoryConfigStore.init(std.testing.allocator);
+    defer memory_store.deinit();
+    _ = try memory_store.applyValidatedWrites(&.{
+        .{ .key = "gateway.port", .value = .{ .integer = 8080 } },
+    });
+    var change_log = store_file.MemoryConfigChangeLog.init(std.testing.allocator);
+    defer change_log.deinit();
+    var side_effect_sink = MemoryConfigSideEffectSink.init(std.testing.allocator);
+    defer side_effect_sink.deinit();
+
+    const pipeline = ConfigWritePipeline.initWithDependencies(
+        std.testing.allocator,
+        definitions[0..],
+        &.{},
+        memory_store.asConfigStore(),
+        change_log.asChangeLog(),
+        side_effect_sink.asSideEffect(),
+        null,
+        null,
+        null,
+        null,
+    );
+
+    var attempt = try pipeline.applyWrite(&.{
+        .{ .key = "gateway.port", .value = .{ .integer = 8080 } },
+    }, false);
+    defer attempt.deinit();
+
+    try std.testing.expect(attempt.applied());
+    try std.testing.expectEqual(@as(usize, 0), attempt.diff_summary.?.changed_count);
+    try std.testing.expect(!attempt.requiresRestart());
+    try std.testing.expectEqual(ConfigChangeKind.unchanged, attempt.diff_summary.?.changes[0].kind);
+    try std.testing.expect(!attempt.diff_summary.?.changes[0].changed);
+    try std.testing.expectEqual(@as(usize, 0), attempt.change_log_count);
+    try std.testing.expectEqual(@as(usize, 0), attempt.side_effect_count);
+    try std.testing.expectEqual(@as(usize, 0), change_log.count());
+    try std.testing.expectEqual(@as(usize, 0), side_effect_sink.count());
+    try std.testing.expectEqual(@as(usize, 1), attempt.stats.?.applied_count);
+    try std.testing.expectEqual(@as(usize, 0), attempt.stats.?.changed_count);
+}

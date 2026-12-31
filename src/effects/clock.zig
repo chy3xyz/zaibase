@@ -120,3 +120,59 @@ test "deadline helpers are stable" {
     clock.sleepMs(5);
     try std.testing.expect(deadlineExceeded(clock, deadline));
 }
+
+test "fake clock drives deadline boundary and interface name" {
+    const FakeClock = struct {
+        now_ns: u64 = 1000,
+        slept_ms: u64 = 0,
+
+        const vtable = Clock.VTable{
+            .now_unix_ms = nowUnixMs,
+            .monotonic_ns = monotonicNs,
+            .sleep_ms = sleepMs,
+            .name = name,
+            .deinit = null,
+        };
+
+        fn nowUnixMs(_: *anyopaque) i64 {
+            return 123;
+        }
+
+        fn monotonicNs(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.now_ns;
+        }
+
+        fn sleepMs(ptr: *anyopaque, ms: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.slept_ms += ms;
+        }
+
+        fn name(_: *anyopaque) []const u8 {
+            return "fake";
+        }
+
+        fn clock(self: *@This()) Clock {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+    };
+
+    var fake = FakeClock{};
+    const clock = fake.clock();
+    try std.testing.expectEqualStrings("fake", clock.name());
+    try std.testing.expectEqual(@as(i64, 123), clock.nowUnixMs());
+
+    const deadline = deadlineAfterMs(clock, 2);
+    try std.testing.expectEqual(@as(u64, 1000 + 2 * std.time.ns_per_ms), deadline);
+    try std.testing.expect(!deadlineExceeded(clock, deadline));
+    fake.now_ns = deadline - 1;
+    try std.testing.expect(!deadlineExceeded(clock, deadline));
+    fake.now_ns = deadline;
+    try std.testing.expect(deadlineExceeded(clock, deadline));
+    clock.sleepMs(7);
+    try std.testing.expectEqual(@as(u64, 7), fake.slept_ms);
+    clock.deinit(std.testing.allocator);
+
+    var native = NativeClock.init();
+    try std.testing.expectEqualStrings("native", native.clock().name());
+}

@@ -18,7 +18,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macos-latest now targets macOS 26 Arm64, whose hosted capacity queue
+        # can exceed GitHub's 15-minute job queue timeout. macos-15-intel is
+        # reliably available and also exercises the x86_64-macos toolchain
+        # download branch (aarch64-macos is exercised locally).
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

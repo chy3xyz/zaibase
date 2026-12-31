@@ -454,3 +454,58 @@ test "memory event bus can unsubscribe subscriptions" {
     try bus.unsubscribe(subscription_id);
     try std.testing.expectEqual(@as(usize, 0), bus.subscriptionCount());
 }
+
+test "memory event bus enforces subscription limits and reports unknown ids" {
+    var bus = MemoryEventBus.init(std.testing.allocator);
+    defer bus.deinit();
+    bus.max_subscriptions = 1;
+
+    const subscription_id = try bus.subscribe(&.{"task."}, 0);
+    try std.testing.expectError(error.SubscriptionLimitReached, bus.subscribe(&.{}, 0));
+    try bus.unsubscribe(subscription_id);
+    try std.testing.expectError(error.SubscriptionNotFound, bus.unsubscribe(subscription_id));
+    try std.testing.expectError(error.SubscriptionNotFound, bus.pollSubscription(std.testing.allocator, subscription_id, 10));
+}
+
+test "memory event bus poll honors filters cursors and zero limit" {
+    var bus = MemoryEventBus.init(std.testing.allocator);
+    defer bus.deinit();
+
+    try std.testing.expectEqual(@as(u64, 0), bus.latestSeq());
+    _ = try bus.publish("command.started", "{}");
+    _ = try bus.publish("task.queued", "{}");
+    _ = try bus.publish("command.completed", "{}");
+
+    const subscription_id = try bus.subscribe(&.{"command."}, 0);
+    var empty_batch = try bus.pollSubscription(std.testing.allocator, subscription_id, 0);
+    defer empty_batch.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), empty_batch.events.len);
+    try std.testing.expect(empty_batch.has_more);
+    try std.testing.expectEqual(@as(u64, 0), empty_batch.last_seq);
+
+    var first_batch = try bus.pollSubscription(std.testing.allocator, subscription_id, 1);
+    defer first_batch.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), first_batch.events.len);
+    try std.testing.expectEqualStrings("command.started", first_batch.events[0].topic);
+    try std.testing.expect(first_batch.has_more);
+    try std.testing.expectEqual(@as(u64, 1), first_batch.last_seq);
+
+    var second_batch = try bus.pollSubscription(std.testing.allocator, subscription_id, 1);
+    defer second_batch.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), second_batch.events.len);
+    try std.testing.expectEqualStrings("command.completed", second_batch.events[0].topic);
+    try std.testing.expect(!second_batch.has_more);
+    try std.testing.expectEqual(@as(u64, 3), second_batch.last_seq);
+
+    const tail_subscription = try bus.subscribe(&.{}, 3);
+    _ = try bus.publish("task.running", "{}");
+    var tail_batch = try bus.pollSubscription(std.testing.allocator, tail_subscription, 10);
+    defer tail_batch.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), tail_batch.events.len);
+    try std.testing.expectEqualStrings("task.running", tail_batch.events[0].topic);
+    try std.testing.expectEqual(@as(u64, 4), tail_batch.events[0].seq);
+
+    const empty = try bus.pollAfter(std.testing.allocator, 99);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+}

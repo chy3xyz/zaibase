@@ -71,7 +71,9 @@ pub const JsonlFileObserver = struct {
         const io = std.Io.Threaded.global_single_threaded.*.io();
         var file = try std.Io.Dir.cwd().createFile(io, self.path, .{ .truncate = false });
         defer file.close(io);
-        try file.writeStreamingAll(io, json_line);
+        // createFile does not append on its own; write at the tracked end
+        // offset so consecutive events do not overwrite earlier lines.
+        try file.writePositionalAll(io, json_line, self.current_bytes);
         self.current_bytes += json_line.len;
     }
 
@@ -103,10 +105,20 @@ fn ensureParentDirectory(path: []const u8) !void {
 fn writeJsonString(writer: *std.Io.Writer, value: []const u8) !void {
     try writer.writeByte('"');
     for (value) |ch| {
-        if (ch == '"' or ch == '\\') {
-            try writer.writeByte('\\');
+        switch (ch) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (ch < 32) {
+                    try writer.print("\\u00{x:0>2}", .{ch});
+                } else {
+                    try writer.writeByte(ch);
+                }
+            },
         }
-        try writer.writeByte(ch);
     }
     try writer.writeByte('"');
 }
@@ -136,4 +148,42 @@ test "jsonl file observer writes a valid json line" {
     try std.testing.expect(std.mem.indexOf(u8, content, "command.completed") != null);
     try std.testing.expectEqual(@as(usize, 0), observer.dropped_events);
     try std.testing.expect(!observer.degraded);
+}
+
+test "jsonl file observer escapes hostile topics into valid json lines" {
+    const io = std.Io.Threaded.global_single_threaded.*.io();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const root_path = try tmp_dir.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root_path);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "escaped.jsonl" });
+    defer std.testing.allocator.free(file_path);
+
+    var observer = try JsonlFileObserver.init(std.testing.allocator, file_path, null);
+    defer observer.deinit();
+
+    const hostile_topic = "topic\"with\\backslash\nnewline\tand\x01control";
+    observer.record(hostile_topic, "{\"ok\":true,\"n\":1}");
+    observer.record("second.topic", "{\"ok\":false}");
+    observer.flush();
+
+    const content = try tmp_dir.dir.readFileAlloc(io, "escaped.jsonl", std.testing.allocator, std.Io.Limit.limited(8192));
+    defer std.testing.allocator.free(content);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, content, "\n"));
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    const first_line = lines.next().?;
+    var first = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first_line, .{});
+    defer first.deinit();
+    try std.testing.expectEqualStrings(hostile_topic, first.value.object.get("topic").?.string);
+    try std.testing.expectEqual(@as(i64, 1), first.value.object.get("payload").?.object.get("n").?.integer);
+
+    const second_line = lines.next().?;
+    var second = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, second_line, .{});
+    defer second.deinit();
+    try std.testing.expectEqualStrings("second.topic", second.value.object.get("topic").?.string);
+    const trailing = lines.next().?;
+    try std.testing.expectEqual(@as(usize, 0), trailing.len);
+    try std.testing.expect(lines.next() == null);
 }

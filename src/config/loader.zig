@@ -272,3 +272,59 @@ test "config loader can read env overrides" {
     try std.testing.expectEqualStrings("gateway.port", fields[0].key);
     try std.testing.expectEqual(@as(i64, 9191), fields[0].value.integer);
 }
+
+test "config loader rejects invalid snapshots and skips unrelated keys" {
+    const definitions = [_]FieldDefinition{
+        .{ .key = "gateway.port", .value_kind = .integer },
+        .{ .key = "logging.level", .value_kind = .string },
+    };
+
+    try std.testing.expectError(error.InvalidConfigSnapshot, ConfigLoader.loadSnapshotJson(std.testing.allocator, "[]", definitions[0..]));
+    try std.testing.expectError(error.InvalidJsonInteger, ConfigLoader.loadSnapshotJson(std.testing.allocator, "{\"gateway\":{\"port\":\"bad\"}}", definitions[0..]));
+    const malformed = ConfigLoader.loadSnapshotJson(std.testing.allocator, "{not json", definitions[0..]);
+    if (malformed) |unexpected| {
+        const list = unexpected;
+        for (list) |*field| field.deinit(std.testing.allocator);
+        std.testing.allocator.free(list);
+        return error.ExpectedInvalidSnapshotError;
+    } else |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+    }
+
+    const fields = try ConfigLoader.loadSnapshotJson(std.testing.allocator, "{\"gateway\":{\"port\":8080,\"extra\":true},\"ignored\":[1,2],\"logging\":{\"level\":\"debug\"}}", definitions[0..]);
+    defer {
+        for (fields) |field| field.deinit(std.testing.allocator);
+        std.testing.allocator.free(fields);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fields.len);
+    try std.testing.expectEqualStrings("gateway.port", fields[0].key);
+    try std.testing.expectEqual(@as(i64, 8080), fields[0].value.integer);
+    try std.testing.expectEqualStrings("logging.level", fields[1].key);
+    try std.testing.expectEqualStrings("debug", fields[1].value.string);
+}
+
+test "config loader maps env var names and ignores unrelated pairs" {
+    const definitions = [_]FieldDefinition{
+        .{ .key = "gateway.port", .value_kind = .integer },
+        .{ .key = "logging.level", .value_kind = .string },
+        .{ .key = "gateway.host", .value_kind = .string },
+    };
+    const pairs = [_]EnvPair{
+        .{ .name = "OURCLAW_GATEWAY_PORT", .value = "9191" },
+        .{ .name = "OURCLAW_LOGGING_LEVEL", .value = "debug" },
+        .{ .name = "OTHER_GATEWAY_PORT", .value = "1234" },
+        .{ .name = "OURCLAW_GATEWAY_HOST", .value = "127.0.0.1" },
+    };
+    const fields = try ConfigLoader.loadEnvOverridesFromPairs(std.testing.allocator, definitions[0..], "ourclaw", pairs[0..]);
+    defer {
+        for (fields) |field| field.deinit(std.testing.allocator);
+        std.testing.allocator.free(fields);
+    }
+    try std.testing.expectEqual(@as(usize, 3), fields.len);
+    try std.testing.expectEqualStrings("gateway.port", fields[0].key);
+    try std.testing.expectEqual(@as(i64, 9191), fields[0].value.integer);
+    try std.testing.expectEqualStrings("logging.level", fields[1].key);
+    try std.testing.expectEqualStrings("debug", fields[1].value.string);
+    try std.testing.expectEqualStrings("gateway.host", fields[2].key);
+    try std.testing.expectEqualStrings("127.0.0.1", fields[2].value.string);
+}

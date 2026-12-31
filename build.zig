@@ -32,9 +32,20 @@ pub fn build(b: *std.Build) void {
     integration_tests.root_module.addImport("zaibase", lib_mod);
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
-    const test_step = b.step("test", "Run zaibase unit and integration tests");
+    const robustness_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/robustness.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    robustness_tests.root_module.addImport("zaibase", lib_mod);
+    const run_robustness_tests = b.addRunArtifact(robustness_tests);
+
+    const test_step = b.step("test", "Run zaibase unit, integration and robustness tests");
     test_step.dependOn(&run_root_tests.step);
     test_step.dependOn(&run_integration_tests.step);
+    test_step.dependOn(&run_robustness_tests.step);
 
     // ── Example executables ────────────────────────────────────────
     // Every example is compiled by "zig build" so a stale example cannot

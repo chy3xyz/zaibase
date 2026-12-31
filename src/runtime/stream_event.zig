@@ -60,3 +60,18 @@ test "render json event keeps event data shape" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"seq\":7") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"data\":{\"ok\":true}") != null);
 }
+
+test "render json event escapes names and omits zero sequence" {
+    const allocator = std.testing.allocator;
+    const name = "a\"b\\c\n\t\x01";
+    const json = try renderJsonEvent(allocator, name, 0, "{\"x\":1,\"list\":[true,null]}");
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"seq\"") == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings(name, obj.get("event").?.string);
+    try std.testing.expectEqual(@as(i64, 1), obj.get("data").?.object.get("x").?.integer);
+    try std.testing.expect(obj.get("seq") == null);
+}

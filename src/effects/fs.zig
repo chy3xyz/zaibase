@@ -330,3 +330,54 @@ test "native file system moves a file" {
     try std.testing.expectEqualStrings("move", loaded);
     try std.testing.expectError(error.FileNotFound, fs_native.readFileAlloc(std.testing.allocator, old_path, 1024));
 }
+
+test "native file system interface dispatches full lifecycle" {
+    const io = std.Io.Threaded.global_single_threaded.*.io();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const root_path = try tmp_dir.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root_path);
+
+    var fs_native = NativeFileSystem.init();
+    const fs = fs_native.fileSystem();
+    try std.testing.expectEqualStrings("native", fs.name());
+    try std.testing.expectEqualStrings("file", FsEntryKind.file.asText());
+    try std.testing.expectEqualStrings("directory", FsEntryKind.directory.asText());
+    try std.testing.expectEqualStrings("sym_link", FsEntryKind.sym_link.asText());
+    try std.testing.expectEqualStrings("other", FsEntryKind.other.asText());
+
+    const source_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "nested", "source.txt" });
+    defer std.testing.allocator.free(source_path);
+    const nested_dir = try std.fs.path.join(std.testing.allocator, &.{ root_path, "nested" });
+    defer std.testing.allocator.free(nested_dir);
+    const atomic_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "deep", "dir", "atomic.txt" });
+    defer std.testing.allocator.free(atomic_path);
+    const moved_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "moved", "target.txt" });
+    defer std.testing.allocator.free(moved_path);
+    const missing_dir = try std.fs.path.join(std.testing.allocator, &.{ root_path, "missing" });
+    defer std.testing.allocator.free(missing_dir);
+
+    try fs.writeFile(source_path, "first");
+    try fs.atomicWriteFile(atomic_path, "atomic");
+    const atomic_loaded = try fs.readFileAlloc(std.testing.allocator, atomic_path, 64);
+    defer std.testing.allocator.free(atomic_loaded);
+    try std.testing.expectEqualStrings("atomic", atomic_loaded);
+
+    const entries = try fs.listDir(std.testing.allocator, nested_dir);
+    defer {
+        for (entries) |*entry| entry.deinit(std.testing.allocator);
+        std.testing.allocator.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expect(hasEntry(entries, "source.txt", .file));
+    try std.testing.expectError(error.FileNotFound, fs.listDir(std.testing.allocator, missing_dir));
+
+    try fs.moveFile(source_path, moved_path);
+    try std.testing.expectError(error.FileNotFound, fs.readFileAlloc(std.testing.allocator, source_path, 64));
+    const moved_loaded = try fs.readFileAlloc(std.testing.allocator, moved_path, 64);
+    defer std.testing.allocator.free(moved_loaded);
+    try std.testing.expectEqualStrings("first", moved_loaded);
+    try fs.deleteFile(moved_path);
+    try std.testing.expectError(error.FileNotFound, fs.readFileAlloc(std.testing.allocator, moved_path, 64));
+    fs.deinit(std.testing.allocator);
+}

@@ -571,3 +571,46 @@ test "memory config change log stores copied entries" {
     try std.testing.expectEqual(@as(usize, 1), change_log.count());
     try std.testing.expectEqualStrings("gateway.port", change_log.entries.items[0].path);
 }
+
+test "memory config store ignores unchanged writes and escapes serialized values" {
+    var store = MemoryConfigStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    const initial = [_]ValidationField{
+        .{ .key = "gateway.port", .value = .{ .integer = 8080 } },
+        .{ .key = "providers.openai.api_key", .value = .{ .string = "line\n\"quoted\"\\" } },
+    };
+    const first = try store.applyValidatedWrites(initial[0..]);
+    try std.testing.expectEqual(@as(usize, 2), first.changed_count);
+
+    const repeated = try store.applyValidatedWrites(initial[0..]);
+    try std.testing.expectEqual(@as(usize, 2), repeated.applied_count);
+    try std.testing.expectEqual(@as(usize, 0), repeated.changed_count);
+
+    const updated = [_]ValidationField{
+        .{ .key = "gateway.port", .value = .{ .integer = 9090 } },
+    };
+    const second = try store.applyValidatedWrites(updated[0..]);
+    try std.testing.expectEqual(@as(usize, 1), second.changed_count);
+
+    const missing_json = try store.readValueJson(std.testing.allocator, "missing");
+    try std.testing.expect(missing_json == null);
+
+    const value_json = try store.readValueJson(std.testing.allocator, "providers.openai.api_key");
+    defer if (value_json) |value| std.testing.allocator.free(value);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, value_json.?, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("line\n\"quoted\"\\", parsed.value.string);
+
+    const nested_fields = [_]ValidationField{
+        .{ .key = "enabled", .value = .{ .boolean = true } },
+        .{ .key = "items", .value = .{ .array = &.{ .{ .integer = 1 }, .{ .string = "a\"b" }, .null } } },
+    };
+    const serialized = try serializeValidationValue(std.testing.allocator, .{ .object = nested_fields[0..] });
+    defer std.testing.allocator.free(serialized);
+    var parsed_nested = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, serialized, .{});
+    defer parsed_nested.deinit();
+    const nested_obj = parsed_nested.value.object;
+    try std.testing.expect(nested_obj.get("enabled").?.bool);
+    try std.testing.expectEqual(@as(usize, 3), nested_obj.get("items").?.array.items.len);
+}

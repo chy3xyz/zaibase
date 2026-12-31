@@ -105,3 +105,39 @@ test "summary trace emits ME/RT/BT/ET data" {
     // Fields are stack-local; skip string field checks
     // Skip field checks
 }
+
+test "summary trace maps exception categories to codes and levels" {
+    var memory_sink = core.logging.sinks.Memory.init(std.testing.allocator, 8);
+    defer memory_sink.deinit();
+    var logger = core.logging.Logger.init(memory_sink.asLogSink(), .trace);
+    defer logger.deinit();
+
+    try std.testing.expectEqualStrings("N", ExceptionCategory.none.code());
+    try std.testing.expectEqualStrings("V", ExceptionCategory.validation.code());
+    try std.testing.expectEqualStrings("B", ExceptionCategory.business.code());
+    try std.testing.expectEqualStrings("A", ExceptionCategory.auth.code());
+    try std.testing.expectEqualStrings("S", ExceptionCategory.system.code());
+
+    const cases = [_]struct { category: ExceptionCategory, expected_level: core.logging.LogLevel }{
+        .{ .category = .validation, .expected_level = .warn },
+        .{ .category = .business, .expected_level = .warn },
+        .{ .category = .auth, .expected_level = .warn },
+        .{ .category = .system, .expected_level = .@"error" },
+        .{ .category = .none, .expected_level = .info },
+    };
+    for (cases) |case| {
+        var trace = try SummaryTrace.begin(std.testing.allocator, &logger, "Auth.Login", null);
+        defer trace.deinit();
+        if (case.category == .none) {
+            trace.finishSuccess();
+            trace.finishError(.system);
+        } else {
+            trace.finishError(case.category);
+            trace.finishSuccess();
+        }
+        const record = memory_sink.latest().?;
+        try std.testing.expectEqual(core.logging.LogRecordKind.summary, record.kind);
+        try std.testing.expectEqual(case.expected_level, record.level);
+    }
+    try std.testing.expectEqual(@as(usize, 5), memory_sink.count());
+}
