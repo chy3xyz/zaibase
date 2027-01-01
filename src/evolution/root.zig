@@ -8,6 +8,7 @@ pub const improvement = @import("improvement.zig");
 pub const gate = @import("gate.zig");
 pub const ledger = @import("ledger.zig");
 pub const versioning = @import("versioning.zig");
+pub const pairwise = @import("pairwise.zig");
 
 pub const Experience = experience.Experience;
 pub const ExperienceOutcome = experience.ExperienceOutcome;
@@ -51,6 +52,26 @@ pub const RollbackGuard = versioning.RollbackGuard;
 pub const ChangeRegistryLoadError = versioning.LoadError;
 pub const ChangeRegistryMutationError = versioning.MutationError;
 pub const ChangeRegistryActivationError = versioning.ActivationError;
+
+pub const EvalSplit = pairwise.EvalSplit;
+pub const EvalCase = pairwise.EvalCase;
+pub const LabelOrder = pairwise.LabelOrder;
+pub const BallotChoice = pairwise.BallotChoice;
+pub const BallotMargin = pairwise.BallotMargin;
+pub const JudgeVote = pairwise.JudgeVote;
+pub const JudgeSubmission = pairwise.JudgeSubmission;
+pub const PairwiseMode = pairwise.PairwiseMode;
+pub const PairwiseVerdict = pairwise.PairwiseVerdict;
+pub const PairwiseGain = pairwise.PairwiseGain;
+pub const PairwiseCaseResult = pairwise.PairwiseCaseResult;
+pub const PairwiseInput = pairwise.PairwiseInput;
+pub const PairwiseCaseOutcome = pairwise.PairwiseCaseOutcome;
+pub const PairwiseResult = pairwise.PairwiseResult;
+pub const PairwiseError = pairwise.PairwiseError;
+pub const PairwiseGate = pairwise.PairwiseGate;
+pub const PairingPlan = pairwise.PairingPlan;
+pub const PairingError = pairwise.PairingError;
+pub const keyPathInsideOutput = pairwise.keyPathInsideOutput;
 
 pub const ModuleStage = enum { scaffold, evolving, stable };
 pub const MODULE_STAGE: ModuleStage = .evolving;

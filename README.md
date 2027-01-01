@@ -29,7 +29,7 @@ is a scope difference, not a claim that one replaces the other.
 |--------|------|--------|
 | `src/core/logging/` | Structured logging (zero external deps) | ✅ Production-ready |
 | `src/memory/` | Agent memory store (in-memory + JSONL file-backed) | ✅ Active |
-| `src/evolution/` | Self-evolution — experience recording, learner, RSI loop, ledger/recovery, promotion gate, change versions | ✅ Active |
+| `src/evolution/` | Self-evolution — experience recording, learner, RSI loop, ledger/recovery, promotion gate, change versions, pairwise adjudication/blind pairing | ✅ Active |
 | `src/servicekit/` | Service vtable interface + lifecycle manager | ✅ Active |
 | `src/core/validation/` | Config & request validation | ✅ Active |
 | `src/observability/` | Traces, metrics, observers | ✅ Active |
@@ -44,6 +44,24 @@ is a scope difference, not a claim that one replaces the other.
 
 ## Recent Changes
 
+### Pairwise Adjudication & Blind Pairing (Unreleased)
+
+- **Deterministic pairwise gate** (`evolution.PairwiseGate`): pure-logic blind
+  A/B tally over generic `EvalCase`/`EvalSplit` inputs with `JudgeVote`,
+  `LabelOrder` presentation mapping and named `PairwiseError` validation
+  errors; supports `clear`/`slight` votes, all-votes-same-side sweep, per-case
+  check medians and regression detection, dev `keep`/`revert`/`pending`,
+  holdout `accept`/`reject`, baseline `gain` + capped `dimension8`, and
+  `fact_claim` surfacing as `needs_fact_verification`.
+- **Deterministic blind pairing plan** (`evolution.PairingPlan`): seeded
+  per-case A/B orders for odd judges and reversed mirrored orders for even
+  judges; the plan stays pure data and callers own secret-key separation.
+- **Tests**: 15 new unit tests cover pairing determinism/reversal, win/tie/
+  shorter-body rules, slight-only sweep, check regression/fact claims, holdout
+  modes and mode/split mismatch, baseline dimension-8 branches, malformed-input
+  errors and the lexical key/output path guard: now
+  **450 unit + 4 integration + 9 robustness tests**.
+
 ### Testing, Robustness & CI Hardening (Unreleased)
 
 - **Denser module tests**: added unit tests across observability
@@ -57,8 +75,9 @@ is a scope difference, not a claim that one replaces the other.
   limits/stdin), app (registry clone, dispatcher allowed sources/missing
   handlers/validation), workflow (missing task runner/event bus) and config
   (parser rejection/escapes, loader snapshot/env edge cases, store unchanged
-  writes/escapes, pipeline preview/unconfigured/unchanged writes): now
-  **435 unit + 4 integration + 9 robustness tests**.
+  writes/escapes, pipeline preview/unconfigured/unchanged writes): the
+  suite stood at 435 unit + 4 integration + 9 robustness tests before the
+  pairwise additions above (now **450 unit**).
 - **Robustness suite** (`tests/robustness.zig`, wired into `zig build test`):
   deterministic fixed-seed fuzzing for `WorkflowCheckpoint.fromJson`,
   `renderJsonEvent`, capability-manifest JSON and `ConfigValueParser`, plus
@@ -279,7 +298,7 @@ is a scope difference, not a claim that one replaces the other.
 ### Agent Memory & Evolution
 
 - **`src/memory/`** — `MemoryStore` vtable interface + `EpisodicMemory` ring-buffer implementation with tag/timestamp queries
-- **`src/evolution/`** — `Experience` recording, `NativeExperienceStore`, `SimpleLearner` that extracts success-rate insights from past actions, plus the RSI improvement loop, durable ledger/recovery, two-stage promotion gate and content-addressed change registry
+- **`src/evolution/`** — `Experience` recording, `NativeExperienceStore`, `SimpleLearner` that extracts success-rate insights from past actions, plus the RSI improvement loop, durable ledger/recovery, two-stage promotion gate, content-addressed change registry and deterministic pairwise adjudication/blind pairing
 
 ### Swarm Coordination & Self-Improvement
 
@@ -310,6 +329,11 @@ is a scope difference, not a claim that one replaces the other.
   budget and strict mean improvement, evidence check)
 - **`src/evolution/versioning.zig`** — `ChangeRegistry` content-addressed
   versions, active pointer, hash verification and guarded rollback
+- **`src/evolution/pairwise.zig`** — deterministic `PairwiseGate` (blind A/B
+  tally, dev/holdout verdicts, check-regression/win-tie rules, baseline gain
+  and dimension-8 score) plus `PairingPlan` deterministic blind presentation
+  orders; invalid ballots return named errors and fact claims surface as
+  `needs_fact_verification`
 
 All of it stays substrate-only: prompt assembly, model routing and applying a
 change remain in the product layer.

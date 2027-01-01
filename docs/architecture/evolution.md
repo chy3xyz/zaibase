@@ -14,6 +14,7 @@ src/evolution/
 ├── learner.zig     # Insight, SimpleLearner, Learner vtable
 ├── improvement.zig # SelfImprovementLoop (RSI), HistoricalRateEvaluator
 ├── gate.zig        # TwoStageGate / PromotionPolicy (deterministic promotion gate)
+├── pairwise.zig    # EvalCase/EvalSplit, PairwiseGate tally, PairingPlan blind order
 ├── ledger.zig      # Ledger: append-only JSONL improvement journal + recovery
 └── versioning.zig  # ChangeRegistry: content-addressed versions + rollback
 ```
@@ -263,6 +264,89 @@ The gate returns static reason strings and the policy version so a custom
 `ImprovementEvaluator` can delegate to it. `outcomeFromGate(decision)` converts
 a `Decision` into an `EvaluationOutcome`, and `ImprovementConfig.policy_version`
 records the policy in the ledger's `run.started` entry.
+
+### Pairwise adjudication & blind pairing
+
+`evolution.PairwiseGate` and `evolution.PairingPlan` provide the deterministic
+protocol behind blind A/B evaluation. They are pure logic: no model calls, file
+I/O, prompts or process spawning. The rules are adapted from
+[darwin-skill](https://github.com/alchaincyf/darwin-skill)'s tally/pairing
+protocol (MIT) but kept substrate-neutral: callers supply body sizes and a
+`metadata_only_change` flag instead of `SKILL.md` or version-name assumptions.
+
+`PairwiseGate.evaluate(allocator, input)` validates cases, presentation orders
+and ballots (returning named `PairwiseError` values such as `MissingBallot`,
+`DuplicateBallot`, `UnknownTestId`, `MissingMargin`, `InvalidCheckCount`,
+`ModeSplitMismatch`), then returns a `PairwiseResult` owning per-case outcomes
+(free with `deinit`). `split` and `mode` must agree: `.holdout` mode requires
+`.holdout` cases, while `.baseline`/`.development` require `.dev` cases.
+
+```zig
+const cases = [_]zaibase.EvalCase{
+    .{ .id = "dev-1", .check_count = 2 },
+    .{ .id = "dev-2", .check_count = 2 },
+};
+const judge_one_votes = [_]zaibase.JudgeVote{
+    .{ .test_id = "dev-1", .prefer = .label_b, .margin = .clear, .a_checks_passed = 1, .b_checks_passed = 2 },
+    .{ .test_id = "dev-2", .prefer = .label_b, .margin = .clear, .a_checks_passed = 1, .b_checks_passed = 2 },
+};
+const judge_two_votes = [_]zaibase.JudgeVote{
+    .{ .test_id = "dev-1", .prefer = .label_a, .margin = .clear, .a_checks_passed = 2, .b_checks_passed = 1 },
+    .{ .test_id = "dev-2", .prefer = .label_a, .margin = .clear, .a_checks_passed = 2, .b_checks_passed = 1 },
+};
+const judges = [_]zaibase.JudgeSubmission{
+    .{ .orders = &.{ .baseline_as_a, .baseline_as_a }, .votes = &judge_one_votes },
+    .{ .orders = &.{ .baseline_as_b, .baseline_as_b }, .votes = &judge_two_votes },
+};
+var result = try zaibase.PairwiseGate.evaluate(allocator, .{
+    .split = .dev,
+    .mode = .development,
+    .cases = &cases,
+    .judges = &judges,
+    .baseline_body_bytes = 100,
+    .candidate_body_bytes = 96,
+});
+defer result.deinit(allocator);
+```
+
+Behavior:
+
+- **Vote mapping** — `LabelOrder` maps visible labels A/B to the hidden baseline
+  and candidate sides; `BallotChoice` is the judge's `label_a`, `label_b` or
+  `tie` choice. `BallotMargin` is `clear` or `slight` (a tie ignores margin;
+  `none` is rejected for a non-tie vote).
+- **Majority and clear votes** — a case has a side majority when more than half
+  of its votes pick that side; it becomes `win`/`loss` only when at least one
+  vote for that side is `clear`, except the sweep rule below.
+- **Sweep exception** — when more than one case exists and every cast vote
+  across the round favors the same side, even `slight` votes count as a win for
+  that side.
+- **Checks** — when a case declares `check_count > 0`, every judge must supply
+  both check counts in `0..check_count` (finite); per-case medians are computed
+  for each side. Any case where the candidate median is lower than the baseline
+  median sets `check_regression = true`.
+- **Modes** — `.baseline` has no verdict and computes `gain` plus the capped
+  `dimension8` score (0-10); `.development` returns `keep` / `revert` /
+  `pending` (check regression forces `revert`; vote ties need more checks or a
+  shorter candidate body; `metadata_only_change` is `pending` first);
+  `.holdout` returns `accept` unless losses outnumber wins or a check regressed
+  (`reject`).
+- **Fact claims** — non-blank `fact_claim` strings are counted in
+  `fact_claim_count` and set `needs_fact_verification`; they never change the
+  verdict. The caller verifies them.
+
+`PairingPlan.init(allocator, cases, judge_count, seed)` generates deterministic
+blind presentation orders: judges 1, 3, 5... draw seeded per-case orders and
+even judges mirror the previous judge's order per case
+(`LabelOrder.reverse()`). `orderFor(judge_index, case_index)` returns the
+mapping for one judge/case pair; free the plan with `deinit`. The plan is
+secret key material: keep it out of judge-visible directories and do not expose
+it to judges. `keyPathInsideOutput(allocator, out_dir, key_path)` is a pure
+lexical guard returning true when the key path resolves to or inside the blind
+output directory (dot/dot-dot components are resolved; symlink resolution and
+case folding remain the caller's responsibility). Both paths must be in the same
+lexical form, for example both absolute; relative paths are not resolved
+against the current working directory.
 
 ### Content-addressed change versions & rollback
 

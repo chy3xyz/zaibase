@@ -8,6 +8,14 @@ All notable changes to zaibase are documented here. The format follows
 
 ### Added
 
+- `evolution.PairwiseGate` & `evolution.PairingPlan` (pure logic, no I/O):
+  deterministic blind A/B tally with generic `EvalCase`/`EvalSplit` inputs,
+  named ballot-validation errors, per-case check medians and regression
+  detection, clear/slight vote rules with all-votes-same-side sweep, dev
+  keep/revert/pending verdicts, holdout accept/reject verdicts, baseline gain
+  plus capped dimension-8 score, fact-claim verification flag, seeded
+  pairing orders with even judges mirroring odd judges, mode/split consistency
+  enforcement and the lexical key/output path guard; 15 new unit tests.
 - Robustness test suite under `tests/robustness.zig` (wired into
   `zig build test`): deterministic fixed-seed fuzzing for
   `WorkflowCheckpoint.fromJson`, `renderJsonEvent`, capability-manifest
@@ -20,8 +28,9 @@ All notable changes to zaibase are documented here. The format follows
   runner error transitions and async failure, filesystem/process runner
   edge cases, dispatcher source/handler/validation paths, config parser
   rejection/escapes, loader snapshot/env edge cases, store unchanged writes,
-  pipeline preview/unconfigured/unchanged writes): 435 unit + 4 integration +
-  9 robustness tests.
+  pipeline preview/unconfigured/unchanged writes): the suite stood at 435
+  unit + 4 integration + 9 robustness tests before the pairwise additions
+  above (now 450 unit).
 
 ### Changed
 
