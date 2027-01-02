@@ -15,6 +15,7 @@ src/evolution/
 ├── improvement.zig # SelfImprovementLoop (RSI), HistoricalRateEvaluator
 ├── gate.zig        # TwoStageGate / PromotionPolicy (deterministic promotion gate)
 ├── pairwise.zig    # EvalCase/EvalSplit, PairwiseGate tally, PairingPlan blind order
+├── fs_adapter.zig  # FileTreeSnapshot capture/restore, BlindMaterialAdapter
 ├── ledger.zig      # Ledger: append-only JSONL improvement journal + recovery
 └── versioning.zig  # ChangeRegistry: content-addressed versions + rollback
 ```
@@ -347,6 +348,118 @@ output directory (dot/dot-dot components are resolved; symlink resolution and
 case folding remain the caller's responsibility). Both paths must be in the same
 lexical form, for example both absolute; relative paths are not resolved
 against the current working directory.
+
+### Filesystem snapshot/restore & blind material adapter
+
+`evolution.FileTreeSnapshot` and `evolution.BlindMaterialAdapter` connect the
+pairwise protocol to real files through `effects.FileSystem` (no direct
+`std.fs` calls in the adapter, so callers can inject a fake backend). Both are
+substrate-only: they copy, compare, redact and write files, but never invoke
+models, prompts or processes.
+
+#### FileTreeSnapshot
+
+```zig
+var snapshot = zaibase.FileTreeSnapshot.init(fs);
+const captured = try snapshot.capture(allocator, source_root, snapshot_root, .{
+    .exclude_names = &.{"transcript.md"},
+    .exclude_prefixes = &.{"cache/private"},
+});
+const restored = try snapshot.restore(allocator, snapshot_root, target_root, .{
+    .exclude_names = &.{"transcript.md"},
+    .exclude_prefixes = &.{"cache/private"},
+});
+```
+
+- **Capture** makes `snapshot_root` match the included part of `source_root`:
+  new/changed files are written with `atomicWriteFile`, unchanged files are
+  skipped (`files_unchanged`), extra snapshot files are deleted
+  (`files_removed`), and missing/empty source directories are created. Reports
+  include `files`, `directories`, `bytes`, `files_written`, `bytes_written`,
+  `files_unchanged`, `files_removed` and `directories_created`.
+- **Restore** writes snapshot files into `target_root` using
+  `atomicWriteFile`, skips identical target files, creates missing directories
+  and deletes extra target files. It performs the same preflight as capture:
+  conflicts (`PathConflict` when a file would replace a directory or a
+  directory would replace a file), limit violations and option errors are
+  detected before any target file is written or deleted.
+- **Exclusions** — `exclude_names` matches an entry basename at any depth and
+  `exclude_prefixes` matches a relative path prefix (exact or ancestor
+  directory). Exclusions apply on both source and destination traversal, so an
+  excluded file in the destination is never copied over and never deleted.
+- **Safety and limits** — `SnapshotOptions.max_entries` (files + directories),
+  `max_depth` (root children have depth 1), `max_file_bytes` (inclusive) and
+  `max_total_bytes` bound work; violations return named errors
+  (`TooManyEntries`, `DepthLimitExceeded`, `FileTooLarge`,
+  `TotalBytesExceeded`). Entry names that are empty, `.`, `..`, or contain
+  `/`, `\` or NUL return `InvalidEntryName`; symlinks and other special entries
+  return `UnsupportedEntry` (excluded entries are skipped before kind checks).
+  Overlapping source/snapshot/target roots return `RootOverlap` using the same
+  lexical path rules as `keyPathInsideOutput` (both paths in a checked pair
+  must use the same lexical form, for example both absolute; symlink
+  resolution and case folding stay the caller's responsibility); missing roots
+  return `SourceMissing` or `SnapshotMissing`.
+- **Limits of atomicity** — only single-file writes are atomic. Capture and
+  restore are not whole-tree transactions, so a mid-operation filesystem error
+  can leave a partially updated tree. `effects.FileSystem` has no directory
+  deletion call, so extra destination directories are left in place and may
+  remain empty after restore or overwrite. All `FileSystem` errors other than
+  `OutOfMemory` are mapped to `StorageFailure`.
+
+#### BlindMaterialAdapter
+
+```zig
+var plan = try zaibase.PairingPlan.init(allocator, &cases, judge_count, seed);
+defer plan.deinit(allocator);
+
+var adapter = zaibase.BlindMaterialAdapter.init(fs);
+const report = try adapter.generate(allocator, .{
+    .cases = &cases,
+    .plan = &plan,
+    .baseline_root = "runs/baseline",
+    .candidate_root = "runs/candidate",
+    .output_root = "runs/blind",
+    .key_path = ".zaibase/blind-key.json",
+    .redact_paths = &.{worktree_root},
+    .overwrite = false,
+});
+```
+
+- **Layout** — for each judge `n` (1-based) and case, the adapter writes
+  `output_root/j<n>/<case-id>/A/<relative file>` and `.../B/<relative file>`.
+  `plan.orderFor(judge_index, case_index)` maps baseline/candidate to labels A
+  and B exactly like `PairwiseGate`; even judges mirror odd judges in reverse.
+  Case trees are copied with `atomicWriteFile` and empty directories are
+  recreated. `BlindMaterialReport` reports `judges`, `cases`, `files_copied`,
+  `bytes_written` and `redacted_files`.
+- **Key JSON** — written to `key_path` after the material tree with the shape
+  `{"j1":{"case-1":{"A":"baseline","B":"candidate"}}}`. `key_path` is
+  rejected with `KeyInsideOutput` when it resolves to/inside `output_root` and
+  with `KeyConflict` when it overlaps `baseline_root`, `candidate_root` or
+  contains `output_root`. Case ids must be safe single path components
+  (`InvalidCaseId`); duplicate ids return `DuplicateCaseId`. Plans with no
+  judges or mismatched case counts return `NoJudges` / `InvalidPlan`.
+- **Exclusions and validation** — default `exclude_names` are `.git`,
+  `__pycache__` and `transcript.md`; `exclude_prefixes` is also supported.
+  Every baseline/candidate case directory must exist and contain at least one
+  included file (`MissingCaseOutput`, `EmptyCaseOutput`). All roots and the
+  key are validated before anything is created; baseline, candidate and output
+  roots may not overlap (`RootOverlap`). Limits (`max_entries`, `max_depth`,
+  `max_file_bytes`, `max_total_bytes` where the byte budget is shared across
+  all copied input files) return the same named errors as snapshots.
+- **Output handling** — a non-empty `output_root` fails with `OutputExists`
+  unless `overwrite = true`. With overwrite, all existing files under
+  `output_root` are deleted (directories cannot be deleted), planned files that
+  collide with an existing directory return `PathConflict` during preflight
+  before any deletion, and the full preflight (all case files read, output
+  conflict checks, key serialization) completes before the first mutation or
+  write.
+- **Redaction** — copied file bytes have `baseline_root`, `candidate_root` and
+  any `redact_paths` replaced by `redaction_marker` (default `<dir>`). Matching
+  is longest-first and covers raw, JSON-string-escaped and percent-encoded
+  (uppercase and lowercase hex) path forms; `redacted_files` counts copies whose bytes
+  changed. File names are not redacted. Key writing happens after material
+  writes and is not part of a whole-tree transaction.
 
 ### Content-addressed change versions & rollback
 

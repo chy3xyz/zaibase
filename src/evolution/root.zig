@@ -9,6 +9,7 @@ pub const gate = @import("gate.zig");
 pub const ledger = @import("ledger.zig");
 pub const versioning = @import("versioning.zig");
 pub const pairwise = @import("pairwise.zig");
+pub const fs_adapter = @import("fs_adapter.zig");
 
 pub const Experience = experience.Experience;
 pub const ExperienceOutcome = experience.ExperienceOutcome;
@@ -72,6 +73,17 @@ pub const PairwiseGate = pairwise.PairwiseGate;
 pub const PairingPlan = pairwise.PairingPlan;
 pub const PairingError = pairwise.PairingError;
 pub const keyPathInsideOutput = pairwise.keyPathInsideOutput;
+
+pub const FileTreeSnapshot = fs_adapter.FileTreeSnapshot;
+pub const SnapshotOptions = fs_adapter.SnapshotOptions;
+pub const SnapshotReport = fs_adapter.SnapshotReport;
+pub const RestoreReport = fs_adapter.RestoreReport;
+pub const SnapshotError = fs_adapter.SnapshotError;
+pub const BlindMaterialAdapter = fs_adapter.BlindMaterialAdapter;
+pub const BlindMaterialOptions = fs_adapter.BlindMaterialOptions;
+pub const BlindMaterialReport = fs_adapter.BlindMaterialReport;
+pub const BlindMaterialError = fs_adapter.BlindMaterialError;
+pub const defaultBlindExcludeNames = fs_adapter.defaultBlindExcludeNames;
 
 pub const ModuleStage = enum { scaffold, evolving, stable };
 pub const MODULE_STAGE: ModuleStage = .evolving;

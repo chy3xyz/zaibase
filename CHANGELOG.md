@@ -16,6 +16,16 @@ All notable changes to zaibase are documented here. The format follows
   plus capped dimension-8 score, fact-claim verification flag, seeded
   pairing orders with even judges mirroring odd judges, mode/split consistency
   enforcement and the lexical key/output path guard; 15 new unit tests.
+- `evolution.FileTreeSnapshot` & `evolution.BlindMaterialAdapter` (over
+  `effects.FileSystem`): deterministic file-tree snapshot/restore with
+  two-sided exclusions, safe-name/root-overlap/path-conflict preflight,
+  entry/depth/byte limits, unchanged detection and stale-file removal; blind
+  material generation with `j<n>/<case>/A|B` layout from `PairingPlan`, key
+  JSON outside output, default `.git`/`__pycache__`/`transcript.md`
+  exclusions, output-exists/overwrite/conflict guards and longest-first raw/
+  JSON-escaped/percent-encoded path redaction; 11 new unit tests. Only
+  single-file writes are atomic, and extra destination directories may remain
+  because `FileSystem` cannot delete directories.
 - Robustness test suite under `tests/robustness.zig` (wired into
   `zig build test`): deterministic fixed-seed fuzzing for
   `WorkflowCheckpoint.fromJson`, `renderJsonEvent`, capability-manifest
@@ -29,8 +39,8 @@ All notable changes to zaibase are documented here. The format follows
   edge cases, dispatcher source/handler/validation paths, config parser
   rejection/escapes, loader snapshot/env edge cases, store unchanged writes,
   pipeline preview/unconfigured/unchanged writes): the suite stood at 435
-  unit + 4 integration + 9 robustness tests before the pairwise additions
-  above (now 450 unit).
+  unit + 4 integration + 9 robustness tests before the pairwise and adapter
+  additions above (now 461 unit).
 
 ### Changed
 

@@ -29,7 +29,7 @@ is a scope difference, not a claim that one replaces the other.
 |--------|------|--------|
 | `src/core/logging/` | Structured logging (zero external deps) | ✅ Production-ready |
 | `src/memory/` | Agent memory store (in-memory + JSONL file-backed) | ✅ Active |
-| `src/evolution/` | Self-evolution — experience recording, learner, RSI loop, ledger/recovery, promotion gate, change versions, pairwise adjudication/blind pairing | ✅ Active |
+| `src/evolution/` | Self-evolution — experience recording, learner, RSI loop, ledger/recovery, promotion gate, change versions, pairwise adjudication/blind pairing, file-tree snapshot & blind material adapter | ✅ Active |
 | `src/servicekit/` | Service vtable interface + lifecycle manager | ✅ Active |
 | `src/core/validation/` | Config & request validation | ✅ Active |
 | `src/observability/` | Traces, metrics, observers | ✅ Active |
@@ -44,7 +44,7 @@ is a scope difference, not a claim that one replaces the other.
 
 ## Recent Changes
 
-### Pairwise Adjudication & Blind Pairing (Unreleased)
+### Pairwise Adjudication, Blind Pairing & Filesystem Adapters (Unreleased)
 
 - **Deterministic pairwise gate** (`evolution.PairwiseGate`): pure-logic blind
   A/B tally over generic `EvalCase`/`EvalSplit` inputs with `JudgeVote`,
@@ -56,11 +56,24 @@ is a scope difference, not a claim that one replaces the other.
 - **Deterministic blind pairing plan** (`evolution.PairingPlan`): seeded
   per-case A/B orders for odd judges and reversed mirrored orders for even
   judges; the plan stays pure data and callers own secret-key separation.
+- **Filesystem snapshot/restore** (`evolution.FileTreeSnapshot`):
+  `effects.FileSystem`-based capture/restore with exclusions on both sides,
+  safe entry-name validation, root-overlap/path-conflict preflight,
+  entry/depth/byte limits, single-file atomic writes, unchanged detection and
+  stale-file removal; symlinks/other special entries are rejected and
+  `FileSystem` failures map to named `SnapshotError`s.
+- **Blind material generator** (`evolution.BlindMaterialAdapter`): writes
+  `j<n>/<case>/A|B` trees from `PairingPlan` orders, a separate key JSON
+  outside the output root, default `.git`/`__pycache__`/`transcript.md`
+  exclusions, output-exists/overwrite/conflict guards and longest-first
+  raw/escaped/percent-encoded path redaction before writing.
 - **Tests**: 15 new unit tests cover pairing determinism/reversal, win/tie/
   shorter-body rules, slight-only sweep, check regression/fact claims, holdout
   modes and mode/split mismatch, baseline dimension-8 branches, malformed-input
-  errors and the lexical key/output path guard: now
-  **450 unit + 4 integration + 9 robustness tests**.
+  errors and the lexical key/output path guard; 11 more cover snapshot
+  sync/restore, conflict and limit preflight, fake-filesystem rejection/error
+  mapping, blind A/B/key/redaction/output handling. The suite now stands at
+  **461 unit + 4 integration + 9 robustness tests**.
 
 ### Testing, Robustness & CI Hardening (Unreleased)
 
@@ -334,6 +347,10 @@ is a scope difference, not a claim that one replaces the other.
   and dimension-8 score) plus `PairingPlan` deterministic blind presentation
   orders; invalid ballots return named errors and fact claims surface as
   `needs_fact_verification`
+- **`src/evolution/fs_adapter.zig`** — `FileTreeSnapshot` capture/restore and
+  `BlindMaterialAdapter` generation over `effects.FileSystem`: exclusions,
+  safe-name/path/limit preflight, atomic single-file replacement, separate key
+  JSON and path redaction
 
 All of it stays substrate-only: prompt assembly, model routing and applying a
 change remain in the product layer.
